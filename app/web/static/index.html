@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Counter Calibration GUI</title>
+  <link rel="stylesheet" href="/static/styles.css?v=5">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Slim Single-Row Header -->
+    <header class="top-bar">
+      <div class="top-left">
+        <label class="top-label" for="run-input">Run:</label>
+        <div class="run-stepper">
+          <button id="prev-run-btn" class="btn btn-dark run-step-btn" title="前の有効なrun">◀</button>
+          <input id="run-input" type="text" inputmode="numeric" value="7000" class="run-input">
+          <button id="next-run-btn" class="btn btn-dark run-step-btn" title="次の有効なrun">▶</button>
+        </div>
+        <button id="apply-run-btn" class="btn btn-light">適用</button>
+      </div>
+
+      <span id="detected-mode-badge" class="mode-badge">判定中...</span>
+
+      <div class="spacer"></div>
+
+      <div class="top-right">
+        <span id="status-msg" class="top-status"></span>
+        <button id="refresh-btn" class="btn btn-dark">更新</button>
+        <button id="jobs-btn" class="btn btn-dark">Jobs</button>
+        <button id="log-toggle-btn" class="btn btn-dark">Log</button>
+        <button id="top-stop-btn" class="btn btn-danger hidden">停止</button>
+      </div>
+    </header>
+
+    <!-- Main 2-Column Layout: Left Workflow / Right Large PDF -->
+    <main id="main-grid" class="main-grid">
+      <aside id="workflow-pane" class="workflow-pane">
+        <div id="workflow-list" class="workflow-scroll"></div>
+        <div id="config-panel" class="config-panel hidden">
+          <div class="cfg-header">
+            <button id="cfg-close-btn" class="btn btn-sm">← 戻る</button>
+            <span id="cfg-title" class="cfg-title">フィット範囲編集</span>
+            <span id="cfg-dirty-badge" class="dirty-badge hidden">● 未保存</span>
+            <div class="btn-group">
+              <button id="cfg-mode-form" class="btn btn-sm active-tab">Form</button>
+              <button id="cfg-mode-raw" class="btn btn-sm">Raw</button>
+            </div>
+          </div>
+          <div id="cfg-tpl-banner" class="banner banner-warn hidden"></div>
+          <div id="cfg-form-area" class="cfg-form-area"></div>
+          <textarea id="cfg-raw-area" class="cfg-raw-area hidden" spellcheck="false"></textarea>
+          <div id="cfg-feedback" class="cfg-feedback hidden"></div>
+          <div class="cfg-footer">
+            <button id="cfg-reset-btn" class="btn btn-sm">Template</button>
+            <button id="cfg-reload-btn" class="btn btn-sm">再読込</button>
+            <span class="spacer"></span>
+            <button id="cfg-save-btn" class="btn btn-sm btn-primary">保存</button>
+          </div>
+        </div>
+      </aside>
+
+      <section class="pdf-pane">
+        <div class="pdf-toolbar">
+          <select id="plot-select" class="plot-select"></select>
+          <div id="img-zoom-controls" class="btn-group hidden">
+            <button id="zoom-out-btn" class="btn btn-sm">-</button>
+            <span id="zoom-label" class="zoom-label">Fit</span>
+            <button id="zoom-in-btn" class="btn btn-sm">+</button>
+            <button id="zoom-fit-btn" class="btn btn-sm">Fit</button>
+            <button id="zoom-reset-btn" class="btn btn-sm">100%</button>
+          </div>
+          <button id="plot-reload-btn" class="btn btn-sm">再読み込み</button>
+          <a id="plot-open-link" class="btn btn-sm hidden" target="_blank" rel="noopener">別タブ</a>
+          <button id="pdf-expand-btn" class="btn btn-sm">PDF最大化</button>
+        </div>
+
+        <div id="pdf-viewer" class="pdf-viewer">
+          <div id="plot-empty" class="empty-msg">左の手順から PDF ボタンをクリックするか、スクリプトを実行してください。</div>
+          <iframe id="pdf-frame" class="pdf-frame hidden" title="PDF Preview"></iframe>
+          <div id="img-scroll" class="img-scroll hidden">
+            <img id="img-preview" alt="Plot preview">
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- On-Demand Console Log Modal -->
+  <dialog id="log-dialog" class="modal modal-wide">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h3>実行ログ</h3>
+        <span id="log-file-path" class="log-path"></span>
+        <span class="spacer"></span>
+        <button id="log-stop-btn" class="btn btn-sm btn-danger hidden">停止</button>
+        <button id="log-copy-btn" class="btn btn-sm">コピー</button>
+        <button id="log-clear-btn" class="btn btn-sm">クリア</button>
+        <button id="log-close-btn" class="btn btn-sm">閉じる</button>
+      </div>
+      <pre id="log-output" class="log-output"></pre>
+    </div>
+  </dialog>
+
+  <!-- Submitter Confirm Modal -->
+  <dialog id="submit-dialog" class="modal modal-medium">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h3>Submitter 実行確認</h3>
+        <button id="submit-close-btn" class="btn btn-sm">閉じる</button>
+      </div>
+      <input id="submit-cmd-input" type="text" readonly class="mono-input">
+      <div id="submit-dry-status" class="small-bold"></div>
+      <pre id="submit-dry-output" class="confirm-pre"></pre>
+      <div class="modal-footer">
+        <button id="submit-cancel-btn" class="btn">キャンセル</button>
+        <button id="submit-confirm-btn" class="btn btn-primary">Submitter 実行</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- param_writer Confirm Modal -->
+  <dialog id="writer-dialog" class="modal modal-medium">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h3>param_writer 実行確認</h3>
+        <button id="writer-close-btn" class="btn btn-sm">閉じる</button>
+      </div>
+      <div class="banner banner-warn">
+        共有の <code>param/</code> ファイルを書き換え、<code>gitpush.py</code> でコミット・プッシュします。内容を確認してから実行してください。
+      </div>
+      <input id="writer-cmd-input" type="text" readonly class="mono-input">
+      <div id="writer-summary" class="writer-summary"></div>
+      <div id="writer-warnings" class="banner banner-err hidden"></div>
+      <pre id="writer-diff-output" class="confirm-pre"></pre>
+      <div class="modal-footer">
+        <button id="writer-cancel-btn" class="btn">キャンセル</button>
+        <button id="writer-confirm-btn" class="btn btn-danger">param_writer 実行</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- On-Demand Jobs Modal -->
+  <dialog id="jobs-dialog" class="modal modal-wide">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h3>Jobs &amp; tmux</h3>
+        <span class="spacer"></span>
+        <button id="jobs-refresh-btn" class="btn btn-sm">更新</button>
+        <button id="jobs-close-btn" class="btn btn-sm">閉じる</button>
+      </div>
+      <div class="jobs-grid">
+        <div>
+          <h4>runmanager/stat/*.json</h4>
+          <div id="jobs-err" class="banner banner-err hidden"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>File</th><th>Status</th><th>Updated</th><th>Summary</th></tr></thead>
+              <tbody id="jobs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div>
+          <h4>tmux Sessions</h4>
+          <div id="tmux-err" class="banner banner-err hidden"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Session</th><th>Created</th><th>Win</th><th>Att</th></tr></thead>
+              <tbody id="tmux-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js?v=5"></script>
+</body>
+</html>

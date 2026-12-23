@@ -1,0 +1,169 @@
+# analysis-tools Counter Calibration GUI — 設計書（試作 v0.1）
+
+本書は `~/analysis-tools/gui/` に実装した Counter 系（RF / T0 / TOF / TAG）キャリブレーション支援 GUI の設計判断・構成・仕様・拡張指針をまとめたものです。
+
+---
+
+## 1. 目的と設計判断（ADR）
+
+### 目的
+- `~/analysis-tools` の Counter 系キャリブレーション手順（`ver 2.0` フロー表）を、Run 番号入力から **Submitter → スクリプト実行 → PDF 確認 → フィット範囲編集 → param_writer** の順に迷わず実行できる GUI を提供する。
+- `analysis-tools` 本体のスクリプト・TOML 形式・共有 `param/` の規約を変更せず、`gui/` 配下のみで完結させる。
+
+### 技術選定の経緯
+| 案 | 評価 | 結果 |
+|---|---|---|
+| PySide6 + Qt Quick（X11 転送） | ソフトウェア描画のフルフレーム転送が SSH 越しに非常に重く、`libxcb-cursor0` も必要 | 不採用（整理済み） |
+| PySide6.QtWidgets（X11 転送） | Qt Quick より改善したが、SSH X11 の往復遅延・画像転送負荷が残り実用未満 | 不採用（整理済み） |
+| **ローカル Web UI（`127.0.0.1` + `ssh -L` / VS Code 転送）** | UI 描画・スクロール・PDF 閲覧（ブラウザ標準ビューア）が手元 PC で完結し圧倒的に軽快。Python 標準ライブラリのみで追加依存・CDN ゼロ | **採用** |
+
+### 原則（Single Source of Truth）
+- `calib-run-map/*.toml` のパースは独自実装せず、`script/module/calib_run_map.py` をそのまま import する。
+- `param_writer` の対象解決・キー関数も `script/param_writer.py` から直接参照する。
+- 共有 `param/` やバッチ投入（`Submitter.py`）は必ず事前プレビュー＋確認モーダルを挟む。
+
+---
+
+## 2. KEKCC セキュリティ・運用規約への準拠
+
+`/group/had/sks/Users/AIforKEKCC.md` を踏まえ、以下のガードをコードレベルで実装している。
+
+1. **ループバック限定バインド**: `validate_loopback_host()` で `127.0.0.1` / `localhost` 以外（`0.0.0.0` 等）を拒否し、ソケットは常に `127.0.0.1` にバインドする。
+2. **フォアグラウンド実行のみ**: デーモン化・自動再起動・定期バッチ投入は行わず、`Ctrl-C` で終了する。
+3. **Origin チェック**: `POST` リクエストに `Origin` ヘッダーがある場合、ホスト名が `127.0.0.1` / `localhost` 以外なら `403` で拒否する。
+4. **パス閉じ込め（Path Confinement）**: `/api/artifact` は `output/pdf` と `output/txt` 配下、`/static/*` は `app/web/static/` 配下に `.resolve()` + `is_relative_to()` で厳格に制限する。
+5. **実行許可リスト（Allowlist）**:
+   - スクリプト実行は `WORKFLOW_SCRIPTS_BY_ID` に定義されたもののみ。
+   - Submitter 起動は `COUNTER_SUBMITTER_OPTIONS` に定義されたキーのみ。
+   - `param_writer` 実行は `COUNTER_WRITER_ALLOWLIST` に定義された `(param_type, detector)` のみ。
+6. **`/tmp` 非使用**: 実行ログ（`gui/.cache/logs/`）と `TMPDIR`（`gui/.cache/tmp/`）はすべて `gui/.cache/` 配下に置く（`.gitignore` 済み）。
+
+---
+
+## 3. アーキテクチャとモジュール責務
+
+```mermaid
+flowchart LR
+    Browser["手元ブラウザ (PDF標準ビューア)"]
+    Tunnel["VS Code Remote-SSH / ssh -L"]
+    Server["app/web/server.py (127.0.0.1:8765)"]
+    MapSvc["CalibMapService"]
+    CfgSvc["ConfigService"]
+    PwSvc["ParamWriterService"]
+    JobSvc["JobMonitorService"]
+    RunSvc["WebRunnerService"]
+    Repo["analysis-tools (script/, calib-run-map/, param-maker/config/, output/, param/)"]
+
+    Browser <--> Tunnel <--> Server
+    Server --> MapSvc --> Repo
+    Server --> CfgSvc --> Repo
+    Server --> PwSvc --> Repo
+    Server --> JobSvc --> Repo
+    Server --> RunSvc --> Repo
+```
+
+### モジュール一覧
+| パス | 責務 |
+|---|---|
+| `launch.sh` | `(base)` Python 3 で Web UI（`127.0.0.1:8765`）を起動。`TMPDIR` を `gui/.cache/tmp` に設定 |
+| `app/paths.py` | リポジトリ内パスの一元管理（`RepoPaths`）と `script/` import 補助 |
+| `app/workflow_registry.py` | Counter 系 `ver 2.0` 手順（モード・ステップ①〜⑤・スクリプト・PDF パターン・Config・writer）の宣言的定義 |
+| `app/services/calib_map_service.py` | `calib_run_map.py` ラッパー、モード自動判定、前後有効 run 算出、ステップ評価・PDF 探索 |
+| `app/services/config_service.py` | 全 6 種フィット範囲設定のパース・バリデーション・コメント保持シリアライズ・バックアップ付き原子書き込み |
+| `app/services/param_writer_service.py` | `param_writer.py` の読み取り専用差分プレビューと許可リスト付きコマンド構築 |
+| `app/services/job_monitor_service.py` | `runmanager/stat/*.json`（`fcntl.LOCK_SH` 共有ロック付き）・`tmux list-sessions`・`Submitter.py --dry-run` |
+| `app/services/web_runner_service.py` | 単一子プロセスの実行管理・増分ログバッファ・`gui/.cache/logs/gui_YYYYmmdd.log` への自動永続化 |
+| `app/web/server.py` | ループバック限定 `ThreadingHTTPServer` と REST JSON API / 静的・成果物配信 |
+| `app/web/static/{index.html,styles.css,app.js}` | 外部依存ゼロのフロントエンド UI |
+
+---
+
+## 4. Counter ワークフロー仕様（ver 2.0）とモード自動判定
+
+### モード自動判定ルール（タブ分割なし）
+ユーザー入力の `run` 番号に対し、以下の優先順で判定する：
+
+1. `RF.toml` のいずれかのテーブルの `filename_run` に含まれる → **`mode_switch`（モード切り替えの時）**：① → ② → ③ → ④ → ⑤
+2. 上記以外で `TOF.toml`（`HDPHC`）の `filename_run` に含まれる → **`every_100_runs`（100runに1回param）**：③ → ④ → ⑤
+3. 上記以外で `TOF.toml`（`HDPRM`）の `filename_run` に含まれる → **`every_10_runs`（10runに1回param）**：③
+4. いずれにも含まれない → **無効な run 番号**として警告表示（対象 run をカバーする `filename_run` があれば候補ボタンを提示）
+
+`all_valid_runs = sorted(rf_filename_runs | tof_hdphc_runs | tof_hdprm_runs)` から `prev_valid_run` / `next_valid_run` を算出し、上部バーの `◀` / `▶` ボタン（および入力欄の `↓` / `↑` キー）で有効な run 番号間を直接移動できる。
+
+### ステップ対応表
+| 順 | Submitter | 項目 | スクリプト（引数） | 主な PDF 探索パターン | フィット範囲 Config | `param_writer` |
+|---|---|---|---|---|---|---|
+| ① | `Counter_hodo` | RF | `rf_01_rf_param.py` (`filename_run`) | `rf_full_runNNNNN.*` | `RF/rf_fit_conf.txt` | `HDPRM RF`, `USER RF` |
+| ① | `Counter_hodo` | TOF raw | `tof_01_tdc_param.py`, `tof_02_adc_param.py` (`filename_run`) | `tof_ud_calib_*_runNNNNN.*`, `make_TOF_ADC_param_NNNNN.*` | `TOF/tof_mip_fit_range.txt` | `HDPRM TOF_raw` |
+| ① | `Counter_hodo` | T0 | `t0_01_update_param.py` (`filename_run`) | `update_T0_param_NNNNN.*` | `T0/t0_fit_conf.txt` | `HDPRM T0` |
+| ① | `Counter_hodo` | TAG | `tag_pl_01_hdprm_tdc.py`, `tag_sf_01_hdprm_tdc.py` (`target_run`) | `runNNNNN_TAG_PL_HDPRM_TDC.*`, `runNNNNN_TAG_SF_HDPRM_TDC.*` | — | `HDPRM TAG_PL`, `HDPRM TAG_SF` |
+| ② | `RF_phc` | RF PHC | `rf_02_rf_phc_param.py` (`filename_run`) | `rf_phc_runNNNNN.*`（`*_p*.png` も対象） | `RF/RF_PHC_param.txt` | `HDPHC RF_PHC` |
+| ③ | `TOF_hyps_2run` | TOF ttof-stof | `tof_03_ttof_stof_param.py` (`filename_run`) | `tof_fit_stof_runNNNNN.*`（旧 `tof_abs_fit_stof_*` 互換） | `TOF/tof_stof_fit_range.txt` | `HDPRM TOF_col` |
+| ④ | `TOF_phc` | TOF PHC | `tof_04_phc_param.py` (`target_run`) | `update_PHC_TOF_NNNNN.*` | — | `HDPHC TOF_PHC` |
+| ⑤ | `TOF_hyps_2run` | TOF ttof-cstof | `tof_05_ttof_cstof_param.py` (`target_run`) | `tof_fit_cstof_runNNNNN.*`（旧 `tof_abs_fit_cstof_*` 互換） | `TOF/tof_cstof_fit_range.txt` | `HDPHC TOF_PHC_col` |
+
+> **PDF 探索の補足**: README の表記とマクロ実装の差異に対応済み（例: RF は `.pdf` の `rf_full_runNNNNN.pdf`、TOF ③/⑤ は `tof_fit_stof_runNNNNN.pdf` / `tof_fit_cstof_runNNNNN.pdf`）。さらに `filename_run` に加え `input_first` 側の `output/pdf/runNNNNN/` も探索する。`USER RF` の書き込み対象 run 番号は `USER.toml` の `filename_run` から解決する。
+
+---
+
+## 5. HTTP API 一覧
+
+| Method | Path | 概要 | 備考 |
+|---|---|---|---|
+| `GET` | `/` | Web UI 本体（`index.html`） | — |
+| `GET` | `/static/<rel>` | CSS / JS 配信 | `app/web/static/` 内限定 |
+| `GET` | `/api/workflow?run=<int>[&mode=<id>][&since=<offset>]` | 自動判定結果・ステップ・検出 PDF・`prev/next_valid_run`・runner 増分状態 | `mode` 省略時は自動判定、`since` でログ重複を防止 |
+| `GET` | `/api/config?rel_path=<path>` | 設定ファイル（なければ template）の読み込み | 許可された 6 種のみ |
+| `GET` | `/api/config/template?rel_path=<path>` | テンプレート読み込み | リセット用 |
+| `GET` | `/api/jobs` | `runmanager/stat/*.json` と `tmux` セッション一覧 | オンデマンド取得 |
+| `GET` | `/api/runner/status?since=<offset>` | 実行状態と増分ログチャンク | 実行中のみ 500ms ポーリング |
+| `GET` | `/api/artifact?path=<abs>` | PDF / PNG / TXT をインライン配信 | `output/pdf`, `output/txt` 内限定 |
+| `POST` | `/api/config/save` | バリデーション＋バックアップ＋原子保存 | `mode: "structured" \| "raw"` |
+| `POST` | `/api/workflow/run-script` | ワークフロースクリプト実行 | `WORKFLOW_SCRIPTS_BY_ID` 限定 |
+| `POST` | `/api/submitter/dry-run` | `Submitter.py --dry-run` 実行 | 確認モーダル用 |
+| `POST` | `/api/submitter/launch` | `Submitter.py` 実行 | ユーザー承認後に呼び出し |
+| `POST` | `/api/param-writer/preview` | `param_writer` 読み取り専用差分プレビュー | ファイル変更・git 実行なし |
+| `POST` | `/api/param-writer/run` | `param_writer.py` 実行 | 許可リスト限定・確認モーダル必須 |
+| `POST` | `/api/runner/stop` | 実行中プロセスへ `SIGTERM`（3秒後 `SIGKILL`） | — |
+| `POST` | `/api/runner/clear` | メモリ内ログバッファをクリア | ログファイルは保持 |
+
+---
+
+## 6. UI / UX 設計
+
+- **スリム 1 行ヘッダー（44px）**: `Run:`（`◀` / テキスト入力 / `▶` / `適用`）、自動判定モードバッジ、`更新`、`Jobs`、`Log`（実行状態バッジ付き）、実行中のみ `停止`。
+- **2 カラム構成（左 430px / 右 残り全幅）**:
+  - 左ペイン（通常時）: ステップカード（`.step-card` は `flex: 0 0 auto; overflow: visible;` で下部切れを防止）。各ステップ内に `1. Submitter` → `2. スクリプト実行` → `3. PDF確認 / フィット範囲` → `4. param_writer` を縦配置し、実行コマンドをそのままボタン表記にする。
+  - 左ペイン（編集時）: `フィット範囲` クリックで手順リストと入れ替わり、**右側の PDF を拡大・スクロールしたまま編集可能**。`← 戻る` または Run 変更で手順リストに復帰。
+  - 右ペイン: ブラウザ標準 PDF ビューア（`<iframe src="/api/artifact?...">`）を全高で配置。`PDF最大化` で画面幅 100% 表示が可能。
+- **オンデマンドモーダル**: Console Log・Jobs・Submitter 確認・`param_writer` 確認はクリック時のみ `<dialog>` で表示し、通常作業時の画面領域を圧迫しない。
+
+---
+
+## 7. 設定ファイル編集・保存仕様
+
+| Config（`param-maker/config/` 相対） | 形式 | 主なバリデーション |
+|---|---|---|
+| `RF/rf_fit_conf.txt` | `mode bunch_interval` 表 + スカラー 6 項目 | mode 重複不可、`bunch_interval > 0`、`peak_rank >= 1`、`bin_width_counts / tdc_counts_per_ns > 0` |
+| `RF/RF_PHC_param.txt` | 10 列モード表 | mode 重複不可、`de_lo < de_hi`、`rf_ylo < rf_yhi`、`nslice / rf_ny > 0` |
+| `T0/t0_fit_conf.txt` | 4 グループ計 19 スカラー | Pedestal/MIP 各 Up/Down で `lo < hi`、`tdc_nsigma > 0` |
+| `TOF/tof_mip_fit_range.txt` | `seg ud fit_min fit_max` | `0 <= seg <= 47`、`ud ∈ {0,1}`、`(seg, ud)` 重複不可、`fit_min < fit_max` |
+| `TOF/tof_stof_fit_range.txt` | `seg flo fhi`（コメントのみ可） | `0 <= seg <= 47`、重複不可、`-5.0 <= flo < fhi <= 25.0`、幅 `>= 0.1` |
+| `TOF/tof_cstof_fit_range.txt` | `seg flo fhi`（コメントのみ可） | `0 <= seg <= 47`、重複不可、`-5.0 <= flo < fhi <= 15.0`、幅 `>= 0.1` |
+
+保存時は既存ファイルと内容が異なる場合、`param-maker/config/backup/<rel_path>.bak.<YYYYmmdd_HHMMSS>` にバックアップを作成した後、同一ディレクトリ内一時ファイル経由の `os.replace()` で原子的に更新する。
+
+---
+
+## 8. テスト構成と今後の拡張方針
+
+### ユニットテスト（`gui/tests/`）
+- `test_calib_map_service.py`: 実 TOML 解決、モード自動判定、`prev/next_valid_run`、`evaluate_counter_workflow`（`run 7000` / `run 7361` PDF 検出）
+- `test_config_service.py`: 全 6 種 Config のテンプレートフォールバック・保存＋バックアップ・異常値拒否
+- `test_job_monitor_service.py`: `runmanager/stat/*.json` 集計・欠損ディレクトリ
+- `test_web_server.py`: ループバック制限、Origin 拒否、パストラバーサル拒否、モード自動判定、増分ログ（重複防止）、`param_writer` 読み取り専用プレビュー、ログファイル出力
+
+### 今後の拡張候補
+1. **`stage_from_tape.py` 連携**: 上部バーまたは専用モーダルから `--dry-run` 確認付きでテープ滞在状況チェック・ステージング申請を行う。
+2. **SDC / CATCH への展開**: `workflow_registry.py` に検出器ごとのモード判定ルール・ステップ定義・Config スキーマ・`param_writer` allowlist を追加する形で横展開可能。
+3. **実行中・完了状態の永続表示**: `output/txt` や `output/pdf` の更新時刻に応じたステップ進捗バッジや、前回の `run` 番号の記憶（`localStorage` 等）。

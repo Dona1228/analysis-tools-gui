@@ -1,0 +1,271 @@
+"""Unit and HTTP integration tests for the loopback-only local Web UI."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from app.paths import RepoPaths
+from app.web.server import create_server, validate_loopback_host
+
+
+def test_validate_loopback_host() -> None:
+    assert validate_loopback_host("127.0.0.1") == "127.0.0.1"
+    assert validate_loopback_host("localhost") == "127.0.0.1"
+    with pytest.raises(ValueError, match="non-loopback"):
+        validate_loopback_host("0.0.0.0")
+    with pytest.raises(ValueError, match="non-loopback"):
+        validate_loopback_host("192.168.1.10")
+
+
+def _make_temp_repo(tmp_path: Path) -> RepoPaths:
+    real_paths = RepoPaths.from_repo_root(Path(__file__).resolve().parents[2])
+    repo = tmp_path / "repo"
+    paths = RepoPaths.from_repo_root(repo)
+
+    (repo / "calib-run-map").mkdir(parents=True)
+    for name in ("RF.toml", "T0.toml", "TOF.toml", "USER.toml"):
+        shutil.copy2(real_paths.map_dir / name, repo / "calib-run-map" / name)
+    (repo / "script").symlink_to(real_paths.script_dir)
+    (repo / "production.lst").write_text("7000\n7029\n", encoding="utf-8")
+
+    for rel in (
+        "RF/rf_fit_conf.txt",
+        "RF/RF_PHC_param.txt",
+        "T0/t0_fit_conf.txt",
+        "TOF/tof_mip_fit_range.txt",
+    ):
+        dst = paths.config_template_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real_paths.config_template_dir / rel, dst)
+
+    pdf_dir = paths.output_pdf_dir / "run07000"
+    pdf_dir.mkdir(parents=True)
+    (pdf_dir / "rf_full_run07000.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    pdf_7361 = paths.output_pdf_dir / "run07361"
+    pdf_7361.mkdir(parents=True)
+    (pdf_7361 / "tof_fit_stof_run07361.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    txt_dir = paths.output_txt_dir / "run07000"
+    txt_dir.mkdir(parents=True)
+    (txt_dir / "run07000_RF_HDPRM_TDC.txt").write_text("hello world\n", encoding="utf-8")
+
+    return paths
+
+
+def test_web_server_endpoints_and_security(tmp_path: Path) -> None:
+    paths = _make_temp_repo(tmp_path)
+    server = create_server(paths, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        # GET /
+        with urllib.request.urlopen(f"{base}/") as resp:
+            assert resp.status == 200
+            html = resp.read().decode("utf-8")
+            assert "Counter Calibration GUI" in html
+
+        # GET /api/config + POST /api/config/save (round-trip + backup)
+        with urllib.request.urlopen(
+            f"{base}/api/config?rel_path=RF/rf_fit_conf.txt"
+        ) as resp:
+            cfg = json.loads(resp.read().decode("utf-8"))
+            assert cfg["using_template"] is True
+
+        req1 = urllib.request.Request(
+            f"{base}/api/config/save",
+            data=json.dumps(
+                {
+                    "rel_path": "RF/rf_fit_conf.txt",
+                    "mode": "structured",
+                    "structured": cfg["structured"],
+                    "base_raw_text": cfg["raw_text"],
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req1) as resp:
+            res1 = json.loads(resp.read().decode("utf-8"))
+            assert res1["ok"] is True
+
+        cfg2 = res1["config"]
+        cfg2["structured"]["scalars"][0]["value"] = 3
+        req2 = urllib.request.Request(
+            f"{base}/api/config/save",
+            data=json.dumps(
+                {
+                    "rel_path": "RF/rf_fit_conf.txt",
+                    "mode": "structured",
+                    "structured": cfg2["structured"],
+                    "base_raw_text": cfg2["raw_text"],
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req2) as resp:
+            res2 = json.loads(resp.read().decode("utf-8"))
+            assert res2["ok"] is True
+            assert res2["backup_path"] != ""
+            assert Path(res2["backup_path"]).is_file()
+
+        # GET /api/artifact allowed PDF
+        pdf_path = paths.output_pdf_dir / "run07000" / "rf_full_run07000.pdf"
+        qs = urllib.parse.urlencode({"path": str(pdf_path)})
+        with urllib.request.urlopen(f"{base}/api/artifact?{qs}") as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "application/pdf"
+            assert resp.read().startswith(b"%PDF-1.4")
+
+        # GET /api/artifact rejects path traversal / outside roots
+        bad_qs = urllib.parse.urlencode({"path": "/etc/passwd"})
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"{base}/api/artifact?{bad_qs}")
+        assert exc_info.value.code == 403
+
+        # GET /api/jobs
+        with urllib.request.urlopen(f"{base}/api/jobs") as resp:
+            assert resp.status == 200
+            jobs_payload = json.loads(resp.read().decode("utf-8"))
+            assert "jobs" in jobs_payload and "tmux" in jobs_payload
+
+        # GET /api/workflow auto-detection from RF.toml / TOF.toml filename_run
+        with urllib.request.urlopen(f"{base}/api/workflow?run=7000") as resp:
+            wf = json.loads(resp.read().decode("utf-8"))
+            assert wf["valid"] is True
+            assert wf["mode"] == "mode_switch"
+            assert [s["order_label"] for s in wf["steps"]] == ["①", "②", "③", "④", "⑤"]
+            assert wf["steps"][0]["submitter_key"] == "Counter_hodo"
+            assert [i["item_id"] for i in wf["steps"][0]["items"]] == [
+                "rf_hdprm",
+                "tof_raw",
+                "t0_hdprm",
+                "tag_hdprm",
+            ]
+            assert wf["steps"][4]["submitter_key"] == "TOF_hyps_2run"
+
+        with urllib.request.urlopen(f"{base}/api/workflow?run=7029") as resp:
+            wf100 = json.loads(resp.read().decode("utf-8"))
+            assert wf100["valid"] is True
+            assert wf100["mode"] == "every_100_runs"
+            assert [s["order_label"] for s in wf100["steps"]] == ["③", "④", "⑤"]
+
+        with urllib.request.urlopen(f"{base}/api/workflow?run=7018") as resp:
+            wf10 = json.loads(resp.read().decode("utf-8"))
+            assert wf10["valid"] is True
+            assert wf10["mode"] == "every_10_runs"
+            assert [s["order_label"] for s in wf10["steps"]] == ["③"]
+            assert wf10["prev_valid_run"] == 7000
+            assert wf10["next_valid_run"] == 7029
+
+        with urllib.request.urlopen(f"{base}/api/workflow?run=7361") as resp:
+            wf7361 = json.loads(resp.read().decode("utf-8"))
+            assert wf7361["valid"] is True
+            assert wf7361["mode"] == "every_10_runs"
+            step3 = wf7361["steps"][0]
+            assert step3["submitter_command"] == "./Submitter.py 7361 TOF_hyps_2run"
+            assert step3["items"][0]["scripts"][0]["command"] == "./tof_03_ttof_stof_param.py 7361"
+            assert step3["items"][0]["writers"][0]["command"] == "./param_writer.sh 7361 HDPRM TOF_col"
+            assert any(p["name"] == "tof_fit_stof_run07361.pdf" for p in step3["items"][0]["plots"])
+            assert any(p["name"] == "tof_fit_stof_run07361.pdf" for p in wf7361["all_plots"])
+
+        with urllib.request.urlopen(f"{base}/api/workflow?run=7035") as resp:
+            wf_mid = json.loads(resp.read().decode("utf-8"))
+            assert wf_mid["valid"] is False
+            assert wf_mid["mode"] is None
+            assert wf_mid["steps"] == []
+            assert wf_mid["error"] != ""
+            assert any(s["run"] == 7029 for s in wf_mid["suggestions"])
+            assert wf_mid["prev_valid_run"] == 7029
+            assert wf_mid["next_valid_run"] == 7041
+
+        with urllib.request.urlopen(f"{base}/api/workflow?run=100") as resp:
+            wf_bad = json.loads(resp.read().decode("utf-8"))
+            assert wf_bad["valid"] is False
+            assert wf_bad["mode"] is None
+            assert wf_bad["steps"] == []
+            assert wf_bad["error"] != ""
+
+        # POST /api/param-writer/preview (read-only diff preview)
+        param_dir = paths.param_dir / "HDPRM"
+        param_dir.mkdir(parents=True, exist_ok=True)
+        target_param = param_dir / "HodoParam_hyps_common_run07000"
+        target_param.write_text("1\t0\t0\t1\t0\t100.0\t-0.001\n", encoding="utf-8")
+        (paths.output_txt_dir / "run07000" / "run07000_RF_HDPRM_TDC.txt").write_text(
+            "1\t0\t0\t1\t0\t101.5\t-0.001\n", encoding="utf-8"
+        )
+        pv_req = urllib.request.Request(
+            f"{base}/api/param-writer/preview",
+            data=json.dumps(
+                {"run_number": 7000, "param_type": "HDPRM", "detector": "RF"}
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(pv_req) as resp:
+            pv = json.loads(resp.read().decode("utf-8"))
+            assert pv["ok"] is True
+            assert pv["can_execute"] is True
+            assert pv["n_replaced"] == 1
+            assert any("101.5" in line for line in pv["diff_lines"])
+        # Confirm target file was NOT modified by preview
+        assert "100.0" in target_param.read_text(encoding="utf-8")
+
+        # GET /api/workflow supports `since` offset to avoid duplicating log chunks
+        with urllib.request.urlopen(f"{base}/api/workflow?run=7000&since=0") as resp:
+            wf_log1 = json.loads(resp.read().decode("utf-8"))
+            offset = wf_log1["runner"]["next_offset"]
+        with urllib.request.urlopen(f"{base}/api/workflow?run=7000&since={offset}") as resp:
+            wf_log2 = json.loads(resp.read().decode("utf-8"))
+            assert wf_log2["runner"]["log_chunk"] == ""
+
+        # Cross-origin POST rejected
+        bad_origin_req = urllib.request.Request(
+            f"{base}/api/runner/clear",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Origin": "https://evil.example.com",
+            },
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info2:
+            urllib.request.urlopen(bad_origin_req)
+        assert exc_info2.value.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_web_runner_writes_log_file(tmp_path: Path) -> None:
+    import sys
+    import time
+    from app.services.web_runner_service import WebRunnerService
+
+    paths = RepoPaths.from_repo_root(tmp_path)
+    runner = WebRunnerService(paths)
+    ok, _ = runner.start([sys.executable, "-c", "print('log-check-ok')"], "test")
+    assert ok is True
+    for _ in range(40):
+        st = runner.status(since=0)
+        if not st["running"]:
+            break
+        time.sleep(0.05)
+    st = runner.status(since=0)
+    assert st["exit_code"] == 0
+    assert "log-check-ok" in st["log_chunk"]
+    log_path = Path(st["log_file"])
+    assert log_path.is_file()
+    assert "log-check-ok" in log_path.read_text(encoding="utf-8")
