@@ -484,19 +484,6 @@ html, body {
   background: var(--surface-alt);
 }
 
-.confirm-pre {
-  margin: 0;
-  padding: 8px;
-  max-height: 300px;
-  overflow: auto;
-  font-family: var(--mono);
-  font-size: 11px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
 .log-path {
   font-family: var(--mono);
   font-size: 10.5px;
@@ -618,9 +605,36 @@ html, body {
 .cfg-feedback.ok { background: var(--ok-bg); color: var(--ok-fg); }
 .cfg-feedback.err { background: var(--err-bg); color: var(--err-fg); }
 
-.writer-summary { font-size: 12px; line-height: 1.5; }
+.submit-hint { font-size: 11px; color: var(--muted); }
+
+.jobs-running { background: #1d4ed8; color: #ffffff; border-color: #1e40af; font-weight: 700; }
+.jobs-running:hover { background: #1e40af; }
+
+.submitter-btn-active {
+  background: #dbeafe;
+  color: #1e40af;
+  border-color: #60a5fa;
+}
 
 /* Jobs Modal */
+.submitter-jobs-section { margin-bottom: 10px; }
+.section-head-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+.section-head-row h4 { margin: 0; font-size: 12.5px; }
+.lsf-badge {
+  font-size: 11px;
+  font-family: var(--mono);
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #e0f2fe;
+  color: #0369a1;
+  border: 1px solid #bae6fd;
+}
+.submitter-table-wrap { max-height: 24vh; }
+.session-cell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.session-name { font-family: var(--mono); font-size: 11px; color: #334155; }
+.job-actions { display: flex; gap: 4px; flex-wrap: nowrap; }
+.stat-stopped { color: var(--muted); font-weight: 700; }
+
 .jobs-grid {
   display: grid;
   grid-template-columns: 1.5fr 1fr;

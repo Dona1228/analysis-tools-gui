@@ -14,6 +14,11 @@ const state = {
   runnerOffset: 0,
   runnerFinishedSeq: 0,
   runnerPollTimer: null,
+  submitterRunningCount: 0,
+  activeSubmitterKeys: new Set(),
+  submitterPollTimer: null,
+  knownSubmitterStatuses: new Map(),
+  viewingSubmitterJobId: "",
   activeConfig: null,
   configMode: "form",
   configDirty: false,
@@ -100,6 +105,7 @@ async function loadWorkflow(autoSelectPlot = true) {
     $("run-input").value = String(wf.target_run);
     updateRunStepButtons();
     updateModeBadge(wf);
+    syncSubmitterSummary(wf.submitter_summary);
     renderWorkflowSteps();
     renderPlotSelect(autoSelectPlot);
     syncRunner(wf.runner);
@@ -179,13 +185,17 @@ function renderWorkflowSteps() {
       )
     );
 
-    // 1. Submitter (full-width command button at top of step)
+    // 1. Submitter (full-width command button at top of step, runs independently)
+    const subKey = `${state.targetRun}:${step.submitter_key}`;
+    const subActive = state.activeSubmitterKeys.has(subKey);
     const subBtn = el("button", {
-      className: "btn btn-submitter cmd-btn run-btn",
-      disabled: state.isRunning ? "disabled" : null,
+      className: `btn btn-submitter cmd-btn submitter-btn${subActive ? " submitter-btn-active" : ""}`,
+      "data-subkey": subKey,
+      "data-base-label": step.submitter_command,
+      disabled: subActive ? "disabled" : null,
       title: `python3 script/Submitter.py ${state.targetRun} ${step.submitter_key}`,
       onClick: () => openSubmitterModal(state.targetRun, step.submitter_key),
-    }, step.submitter_command);
+    }, subActive ? `${step.submitter_command} (実行中)` : step.submitter_command);
 
     card.appendChild(
       el("div", { className: "step-submitter-wrap" },
@@ -434,6 +444,182 @@ function startPolling() {
 }
 
 // ------------------------------------------------------------------
+// Concurrent Submitter Job Management
+// ------------------------------------------------------------------
+function updateSubmitterButtons() {
+  document.querySelectorAll(".submitter-btn").forEach((btn) => {
+    const active = state.activeSubmitterKeys.has(btn.dataset.subkey || "");
+    btn.disabled = active;
+    btn.classList.toggle("submitter-btn-active", active);
+    const base = btn.dataset.baseLabel || btn.textContent;
+    btn.textContent = active ? `${base} (実行中)` : base;
+  });
+}
+
+function syncSubmitterSummary(summary) {
+  if (!summary) return;
+  const count = Number(summary.running || 0);
+  state.submitterRunningCount = count;
+  state.activeSubmitterKeys = new Set(summary.active_keys || []);
+
+  const jobsBtn = $("jobs-btn");
+  if (count > 0) {
+    jobsBtn.textContent = `Jobs (${count} 実行中)`;
+    jobsBtn.className = "btn jobs-running";
+  } else {
+    jobsBtn.textContent = "Jobs";
+    jobsBtn.className = "btn btn-dark";
+  }
+
+  updateSubmitterButtons();
+  ensureSubmitterPolling();
+}
+
+function recordSubmitterTransitions(jobs) {
+  for (const j of jobs || []) {
+    const prev = state.knownSubmitterStatuses.get(j.job_id);
+    if (prev === "RUNNING" && j.status !== "RUNNING") {
+      setStatus(`Submitter 完了: run ${j.run_number} ${j.key} (${j.status})`);
+    }
+    state.knownSubmitterStatuses.set(j.job_id, j.status);
+  }
+}
+
+function ensureSubmitterPolling() {
+  const shouldPoll =
+    state.submitterRunningCount > 0 ||
+    $("jobs-dialog").open ||
+    ($("submitter-log-dialog").open && Boolean(state.viewingSubmitterJobId));
+  if (shouldPoll && state.submitterPollTimer === null) {
+    state.submitterPollTimer = setInterval(pollSubmitterStatus, 5000);
+  } else if (!shouldPoll && state.submitterPollTimer !== null) {
+    clearInterval(state.submitterPollTimer);
+    state.submitterPollTimer = null;
+  }
+}
+
+async function pollSubmitterStatus() {
+  try {
+    if ($("jobs-dialog").open) {
+      await loadJobsModal();
+    } else if (state.submitterRunningCount > 0) {
+      const data = await apiGet("/api/submitter/jobs");
+      recordSubmitterTransitions(data.jobs);
+      syncSubmitterSummary(data.summary);
+    }
+    if ($("submitter-log-dialog").open && state.viewingSubmitterJobId) {
+      await refreshSubmitterLog(state.viewingSubmitterJobId, false);
+    }
+  } catch (_e) { /* retry */ }
+}
+
+function renderActiveJobsTable(activeJobs, lsf) {
+  const badge = $("lsf-summary-badge");
+  if (lsf && lsf.available) {
+    if (lsf.error) {
+      badge.textContent = `LSF (bjobs): error`;
+      badge.title = lsf.error;
+    } else if (lsf.total > 0) {
+      const parts = Object.entries(lsf.counts || {}).map(([k, v]) => `${k} ${v}`);
+      badge.textContent = `LSF (bjobs): ${parts.join(" / ")}`;
+      badge.title = "";
+    } else {
+      badge.textContent = "LSF (bjobs): なし";
+      badge.title = "";
+    }
+    badge.classList.remove("hidden");
+  } else {
+    badge.classList.add("hidden");
+  }
+
+  const tbody = $("active-jobs-tbody");
+  tbody.innerHTML = "";
+  if (!activeJobs || activeJobs.length === 0) {
+    tbody.appendChild(
+      el("tr", {}, el("td", { colSpan: "6", style: "color:#64748b" }, "現在実行中のジョブはありません"))
+    );
+    return;
+  }
+  for (const j of activeJobs) {
+    const cls =
+      j.status === "SUCCESS" || j.status === "DONE" ? "stat-done" :
+      j.status === "ERROR" || j.status === "FAILED" || j.status === "UNCONFIRMED" ? "stat-err" :
+      j.status === "STOPPED" || j.status === "TERMINATED" ? "stat-stopped" : "stat-run";
+
+    const cell = el("div", { className: "session-cell" });
+    if (j.session && j.session !== "-") {
+      cell.appendChild(el("span", { className: "session-name" }, j.session));
+    }
+    if (j.gui_job_id) {
+      const actions = el("div", { className: "job-actions" },
+        el("button", {
+          className: "btn btn-sm",
+          onClick: () => openSubmitterLog(j.gui_job_id),
+        }, "ログ"),
+        el("button", {
+          className: "btn btn-sm btn-danger",
+          onClick: () => stopSubmitterJob(j.gui_job_id, j.run_number, j.name),
+        }, "監視停止")
+      );
+      cell.appendChild(actions);
+    } else if (!j.session || j.session === "-") {
+      cell.appendChild(el("span", { className: "session-name" }, "-"));
+    }
+
+    const runText = (j.run_number !== null && j.run_number !== undefined) ? String(j.run_number) : "-";
+    tbody.appendChild(
+      el("tr", {},
+        el("td", {}, runText),
+        el("td", {}, j.name || "-"),
+        el("td", { className: cls }, j.status || "-"),
+        el("td", { title: j.summary || "" }, j.summary || "-"),
+        el("td", {}, j.updated_at || j.started_at || "-"),
+        el("td", {}, cell)
+      )
+    );
+  }
+}
+
+async function openSubmitterLog(jobId) {
+  state.viewingSubmitterJobId = jobId;
+  await refreshSubmitterLog(jobId, true);
+  if (!$("submitter-log-dialog").open) {
+    $("submitter-log-dialog").showModal();
+  }
+  ensureSubmitterPolling();
+}
+
+async function refreshSubmitterLog(jobId, scrollBottom = false) {
+  try {
+    const data = await apiGet(`/api/submitter/log?job_id=${encodeURIComponent(jobId)}`);
+    $("submitter-log-title").textContent = `Submitter ログ: run ${data.run_number} ${data.key} (${data.status})`;
+    $("submitter-log-path").textContent = data.log_file || "";
+    const out = $("submitter-log-output");
+    const nearBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+    out.textContent = data.log_text || "";
+    if (scrollBottom || nearBottom) {
+      out.scrollTop = out.scrollHeight;
+    }
+  } catch (err) {
+    setStatus(`Submitter ログ取得失敗: ${err.message}`);
+  }
+}
+
+async function stopSubmitterJob(jobId, runNo, key) {
+  try {
+    const res = await apiPost("/api/submitter/stop", { job_id: jobId });
+    setStatus(res.message || `監視停止: run ${runNo} ${key}`);
+    if (res.jobs) {
+      recordSubmitterTransitions(res.jobs);
+    }
+    if (res.summary) syncSubmitterSummary(res.summary);
+    if ($("jobs-dialog").open) await loadJobsModal();
+  } catch (err) {
+    setStatus(`Submitter 停止失敗: ${err.message}`);
+  }
+}
+
+// ------------------------------------------------------------------
 // Fit Range Config Modal
 // ------------------------------------------------------------------
 function setConfigDirty(dirty) {
@@ -639,56 +825,19 @@ async function saveConfig() {
 // ------------------------------------------------------------------
 // Submitter Confirm Modal
 // ------------------------------------------------------------------
-async function openSubmitterModal(runNo, key) {
-  setStatus(`dry-run 確認中: Submitter ${runNo} ${key}...`);
-  try {
-    const dry = await apiPost("/api/submitter/dry-run", { run_number: Number(runNo), key });
-    state.pendingSubmit = { run_number: Number(runNo), key };
-    $("submit-cmd-input").value = dry.launch_command || `python3 script/Submitter.py ${runNo} ${key}`;
-    const st = $("submit-dry-status");
-    st.textContent = `dry-run 結果 (exit=${dry.exit_code}):`;
-    st.style.color = dry.ok ? "#166534" : "#b91c1c";
-    $("submit-dry-output").textContent = dry.output || "(no output)";
-    $("submit-dialog").showModal();
-  } catch (err) {
-    setStatus(`dry-run 失敗: ${err.message}`);
-  }
+function openSubmitterModal(runNo, key) {
+  state.pendingSubmit = { run_number: Number(runNo), key };
+  $("submit-cmd-input").value = `python3 script/Submitter.py ${Number(runNo)} ${key}`;
+  $("submit-dialog").showModal();
 }
 
 // ------------------------------------------------------------------
 // param_writer Confirm Modal
 // ------------------------------------------------------------------
-async function openWriterModal(runNo, paramType, detector) {
-  setStatus(`書き込み差分を確認中: ${runNo} ${paramType} ${detector}...`);
-  try {
-    const pv = await apiPost("/api/param-writer/preview", {
-      run_number: Number(runNo),
-      param_type: paramType,
-      detector,
-    });
-    state.pendingWriter = { run_number: Number(runNo), param_type: paramType, detector };
-    $("writer-cmd-input").value = pv.command;
-
-    const srcInfo = (pv.source_files || []).map((f) => `${f.exists ? "✓" : "✗"} ${f.name}`).join(" / ");
-    $("writer-summary").textContent =
-      `入力: ${srcInfo || "-"}  |  対象: ${pv.target_file || "-"}  |  置換行数: ${pv.n_replaced}`;
-
-    const warnBox = $("writer-warnings");
-    const warns = [...(pv.warnings || [])];
-    if (pv.error) warns.unshift(pv.error);
-    warnBox.textContent = warns.join("\n");
-    warnBox.classList.toggle("hidden", warns.length === 0);
-
-    $("writer-diff-output").textContent =
-      (pv.diff_lines && pv.diff_lines.length > 0)
-        ? pv.diff_lines.join("\n")
-        : (pv.error || "(差分プレビューなし)");
-
-    $("writer-confirm-btn").disabled = !pv.can_execute;
-    $("writer-dialog").showModal();
-  } catch (err) {
-    setStatus(`param_writer プレビュー失敗: ${err.message}`);
-  }
+function openWriterModal(runNo, paramType, detector) {
+  state.pendingWriter = { run_number: Number(runNo), param_type: paramType, detector };
+  $("writer-cmd-input").value = `python3 script/param_writer.py ${Number(runNo)} ${paramType} ${detector}`;
+  $("writer-dialog").showModal();
 }
 
 // ------------------------------------------------------------------
@@ -697,6 +846,13 @@ async function openWriterModal(runNo, paramType, detector) {
 async function loadJobsModal() {
   try {
     const data = await apiGet("/api/jobs");
+    if (data.submitter) {
+      recordSubmitterTransitions(data.submitter);
+    }
+    renderActiveJobsTable(data.active_jobs || [], data.lsf);
+    if (data.submitter_summary) {
+      syncSubmitterSummary(data.submitter_summary);
+    }
     const jErr = data.jobs.error || "";
     $("jobs-err").textContent = jErr;
     $("jobs-err").classList.toggle("hidden", !jErr);
@@ -794,9 +950,25 @@ function wireEvents() {
   });
 
   // Jobs Modal
-  $("jobs-btn").addEventListener("click", () => { loadJobsModal(); $("jobs-dialog").showModal(); });
+  $("jobs-btn").addEventListener("click", () => {
+    loadJobsModal();
+    $("jobs-dialog").showModal();
+    ensureSubmitterPolling();
+  });
   $("jobs-refresh-btn").addEventListener("click", loadJobsModal);
   $("jobs-close-btn").addEventListener("click", () => $("jobs-dialog").close());
+  $("jobs-dialog").addEventListener("close", ensureSubmitterPolling);
+
+  // Submitter Log Modal
+  $("submitter-log-refresh-btn").addEventListener("click", () => {
+    if (state.viewingSubmitterJobId) refreshSubmitterLog(state.viewingSubmitterJobId, true);
+  });
+  $("submitter-log-copy-btn").addEventListener("click", () => copyText($("submitter-log-output").textContent));
+  $("submitter-log-close-btn").addEventListener("click", () => $("submitter-log-dialog").close());
+  $("submitter-log-dialog").addEventListener("close", () => {
+    state.viewingSubmitterJobId = "";
+    ensureSubmitterPolling();
+  });
 
   // Config Panel (in left pane)
   $("cfg-close-btn").addEventListener("click", closeConfigPanel);
@@ -816,8 +988,15 @@ function wireEvents() {
     try {
       const res = await apiPost("/api/submitter/launch", state.pendingSubmit);
       setStatus(res.message || "Submitter を起動しました");
-      if (res.runner) syncRunner(res.runner);
-      startPolling();
+      if (res.job) {
+        state.knownSubmitterStatuses.set(res.job.job_id, res.job.status);
+      }
+      if (res.submitter_summary) {
+        syncSubmitterSummary(res.submitter_summary);
+      }
+      if ($("jobs-dialog").open) {
+        await loadJobsModal();
+      }
     } catch (err) {
       setStatus(`Submitter 起動失敗: ${err.message}`);
     }

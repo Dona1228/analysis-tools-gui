@@ -140,12 +140,54 @@ def test_web_server_endpoints_and_security(tmp_path: Path) -> None:
             assert resp.status == 200
             jobs_payload = json.loads(resp.read().decode("utf-8"))
             assert "jobs" in jobs_payload and "tmux" in jobs_payload
+            assert "active_jobs" in jobs_payload and "active_count" in jobs_payload
+            assert "lsf" in jobs_payload
+            assert "submitter" in jobs_payload and "submitter_summary" in jobs_payload
+
+        # GET /api/submitter/jobs, /api/submitter/log, POST /api/submitter/stop
+        import sys
+        import time
+
+        ok_sub, _, sub_job = server.ctx.submitter_jobs.launch(
+            7000,
+            "Counter_hodo",
+            cmd=[sys.executable, "-c", "print('sub-ok', flush=True)"],
+        )
+        assert ok_sub is True and sub_job is not None
+        for _ in range(40):
+            with urllib.request.urlopen(f"{base}/api/submitter/jobs") as resp:
+                sub_payload = json.loads(resp.read().decode("utf-8"))
+            if sub_payload["summary"]["running"] == 0:
+                break
+            time.sleep(0.05)
+        assert any(j["job_id"] == sub_job["job_id"] and j["status"] == "SUCCESS" for j in sub_payload["jobs"])
+
+        sub_log_qs = urllib.parse.urlencode({"job_id": sub_job["job_id"]})
+        with urllib.request.urlopen(f"{base}/api/submitter/log?{sub_log_qs}") as resp:
+            assert resp.status == 200
+            sub_log = json.loads(resp.read().decode("utf-8"))
+            assert "sub-ok" in sub_log["log_text"]
+
+        with pytest.raises(urllib.error.HTTPError) as exc_missing_log:
+            urllib.request.urlopen(f"{base}/api/submitter/log?job_id=missing")
+        assert exc_missing_log.value.code == 404
+
+        stop_missing_req = urllib.request.Request(
+            f"{base}/api/submitter/stop",
+            data=json.dumps({"job_id": "missing"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_missing_stop:
+            urllib.request.urlopen(stop_missing_req)
+        assert exc_missing_stop.value.code == 409
 
         # GET /api/workflow auto-detection from RF.toml / TOF.toml filename_run
         with urllib.request.urlopen(f"{base}/api/workflow?run=7000") as resp:
             wf = json.loads(resp.read().decode("utf-8"))
             assert wf["valid"] is True
             assert wf["mode"] == "mode_switch"
+            assert "submitter_summary" in wf
             assert [s["order_label"] for s in wf["steps"]] == ["①", "②", "③", "④", "⑤"]
             assert wf["steps"][0]["submitter_key"] == "Counter_hodo"
             assert [i["item_id"] for i in wf["steps"][0]["items"]] == [
@@ -198,30 +240,22 @@ def test_web_server_endpoints_and_security(tmp_path: Path) -> None:
             assert wf_bad["steps"] == []
             assert wf_bad["error"] != ""
 
-        # POST /api/param-writer/preview (read-only diff preview)
-        param_dir = paths.param_dir / "HDPRM"
-        param_dir.mkdir(parents=True, exist_ok=True)
-        target_param = param_dir / "HodoParam_hyps_common_run07000"
-        target_param.write_text("1\t0\t0\t1\t0\t100.0\t-0.001\n", encoding="utf-8")
-        (paths.output_txt_dir / "run07000" / "run07000_RF_HDPRM_TDC.txt").write_text(
-            "1\t0\t0\t1\t0\t101.5\t-0.001\n", encoding="utf-8"
-        )
-        pv_req = urllib.request.Request(
-            f"{base}/api/param-writer/preview",
+        # ParamWriterService allowlist & command construction
+        pw_cmd = server.ctx.param_writer.build_command(7000, "HDPRM", "RF")
+        assert pw_cmd[-3:] == ["7000", "HDPRM", "RF"]
+        assert Path(pw_cmd[1]).name == "param_writer.py"
+
+        bad_pw_req = urllib.request.Request(
+            f"{base}/api/param-writer/run",
             data=json.dumps(
-                {"run_number": 7000, "param_type": "HDPRM", "detector": "RF"}
+                {"run_number": 7000, "param_type": "HDPRM", "detector": "INVALID"}
             ).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(pv_req) as resp:
-            pv = json.loads(resp.read().decode("utf-8"))
-            assert pv["ok"] is True
-            assert pv["can_execute"] is True
-            assert pv["n_replaced"] == 1
-            assert any("101.5" in line for line in pv["diff_lines"])
-        # Confirm target file was NOT modified by preview
-        assert "100.0" in target_param.read_text(encoding="utf-8")
+        with pytest.raises(urllib.error.HTTPError) as exc_bad_pw:
+            urllib.request.urlopen(bad_pw_req)
+        assert exc_bad_pw.value.code == 400
 
         # GET /api/workflow supports `since` offset to avoid duplicating log chunks
         with urllib.request.urlopen(f"{base}/api/workflow?run=7000&since=0") as resp:

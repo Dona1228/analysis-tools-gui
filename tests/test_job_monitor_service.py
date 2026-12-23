@@ -48,3 +48,124 @@ def test_read_runmanager_stats_missing_dir(tmp_path: Path) -> None:
     res = svc.read_runmanager_stats()
     assert res["available"] is False
     assert res["jobs"] == []
+
+
+def test_read_runmanager_singlerun_statuses(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    stat_dir = repo / "hyps-analyzer" / "runmanager" / "stat"
+    stat_dir.mkdir(parents=True)
+
+    for name, payload in (
+        ("s_bjob.json", {"7000": {"stat": "BJOB-RUNNING", "prog": 3, "nseg": 10}}),
+        ("s_merge.json", {"7001": {"stat": "MERGING", "prog": 10, "nseg": 10}}),
+        ("s_purged.json", {"7002": {"stat": "PURGED", "prog": 0, "nseg": 5}}),
+        ("s_staged.json", {"7003": {"stat": "STAGED", "prog": 0, "nseg": 5}}),
+        ("s_term.json", {"7004": {"stat": "TERMINATED", "prog": 1, "nseg": 5}}),
+        (
+            "s_mix_active.json",
+            {
+                "7005": {"stat": "DONE", "prog": 5, "nseg": 5},
+                "7006": {"stat": "BJOB-RUNNING", "prog": 1, "nseg": 5},
+            },
+        ),
+        (
+            "s_mix_term.json",
+            {
+                "7007": {"stat": "DONE", "prog": 5, "nseg": 5},
+                "7008": {"stat": "TERMINATED", "prog": 1, "nseg": 5},
+            },
+        ),
+    ):
+        (stat_dir / name).write_text(json.dumps(payload), encoding="utf-8")
+
+    svc = JobMonitorService(RepoPaths.from_repo_root(repo))
+    res = svc.read_runmanager_stats()
+    by_name = {j["name"]: j["overall"] for j in res["jobs"]}
+    assert by_name["s_bjob.json"] == "BJOB-RUNNING"
+    assert by_name["s_merge.json"] == "MERGING"
+    assert by_name["s_purged.json"] == "PURGED"
+    assert by_name["s_staged.json"] == "STAGED"
+    assert by_name["s_term.json"] == "TERMINATED"
+    assert by_name["s_mix_active.json"] == "RUNNING"
+    assert by_name["s_mix_term.json"] == "ERROR"
+
+
+def test_list_active_jobs_survives_gui_restart(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    stat_dir = repo / "hyps-analyzer" / "runmanager" / "stat"
+    stat_dir.mkdir(parents=True)
+
+    (stat_dir / "runlist_Hodoscope_production_7000_7000_abcd1234_1.json").write_text(
+        json.dumps({"7000": {"stat": "BJOB-RUNNING", "prog": 4, "nseg": 10}}),
+        encoding="utf-8",
+    )
+    (stat_dir / "runlist_Hodoscope_production_7000_7000_deadbeef_1.json").write_text(
+        json.dumps({"7000": {"stat": "BJOB-RUNNING", "prog": 2, "nseg": 10}}),
+        encoding="utf-8",
+    )
+    (stat_dir / "runlist_HypsTracking_production_7029_7029_11223344_1.json").write_text(
+        json.dumps({"7029": {"stat": "DONE", "prog": 10, "nseg": 10}}),
+        encoding="utf-8",
+    )
+
+    svc = JobMonitorService(RepoPaths.from_repo_root(repo))
+    monkeypatch.setattr(
+        svc,
+        "list_tmux_sessions",
+        lambda: {
+            "available": True,
+            "sessions": [
+                {
+                    "name": "job_7000_abcd1234_1",
+                    "created": "2026-12-23 17:00:00",
+                    "attached": False,
+                    "windows": "1",
+                }
+            ],
+            "error": "",
+        },
+    )
+
+    snap = svc.list_active_jobs(gui_submitter_jobs=[], include_bjobs=False)
+    assert snap["active_count"] == 1
+    row = snap["active_jobs"][0]
+    assert row["source"] == "tmux"
+    assert row["run_number"] == 7000
+    assert row["name"] == "Hodoscope"
+    assert row["status"] == "BJOB-RUNNING"
+    assert row["gui_job_id"] == ""
+
+
+def test_list_active_jobs_lsf_fallback(tmp_path: Path, monkeypatch) -> None:
+    svc = JobMonitorService(RepoPaths.from_repo_root(tmp_path / "empty"))
+    monkeypatch.setattr(
+        svc,
+        "list_tmux_sessions",
+        lambda: {"available": True, "sessions": [], "error": ""},
+    )
+    monkeypatch.setattr(
+        svc,
+        "list_lsf_jobs",
+        lambda: {
+            "available": True,
+            "total": 1,
+            "counts": {"RUN": 1},
+            "jobs": [
+                {
+                    "job_id": "12345",
+                    "user": "user",
+                    "stat": "RUN",
+                    "queue": "s",
+                    "exec_host": "ccw01",
+                    "job_name": "hyps_job",
+                    "submit_time": "Dec 23 17:00",
+                }
+            ],
+            "error": "",
+        },
+    )
+
+    snap = svc.list_active_jobs(gui_submitter_jobs=[], include_bjobs=True)
+    assert snap["active_count"] == 1
+    assert snap["active_jobs"][0]["source"] == "bjobs"
+    assert snap["lsf"]["counts"] == {"RUN": 1}

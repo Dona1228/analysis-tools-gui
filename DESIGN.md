@@ -19,8 +19,8 @@
 
 ### 原則（Single Source of Truth）
 - `calib-run-map/*.toml` のパースは独自実装せず、`script/module/calib_run_map.py` をそのまま import する。
-- `param_writer` の対象解決・キー関数も `script/param_writer.py` から直接参照する。
-- 共有 `param/` やバッチ投入（`Submitter.py`）は必ず事前プレビュー＋確認モーダルを挟む。
+- `param_writer` の実行は `COUNTER_WRITER_ALLOWLIST` で許可された `(param_type, detector)` のみに限定する。
+- 共有 `param/` の書き換え（`param_writer`）やバッチ投入（`Submitter.py`）は事前コマンド確認モーダルを挟む（モーダル表示自体は副作用ゼロで、承認後にのみコマンドを直接実行する）。
 
 ---
 
@@ -51,6 +51,7 @@ flowchart LR
     CfgSvc["ConfigService"]
     PwSvc["ParamWriterService"]
     JobSvc["JobMonitorService"]
+    SubSvc["SubmitterJobService"]
     RunSvc["WebRunnerService"]
     Repo["analysis-tools (script/, calib-run-map/, param-maker/config/, output/, param/)"]
 
@@ -59,6 +60,7 @@ flowchart LR
     Server --> CfgSvc --> Repo
     Server --> PwSvc --> Repo
     Server --> JobSvc --> Repo
+    Server --> SubSvc --> Repo
     Server --> RunSvc --> Repo
 ```
 
@@ -70,8 +72,9 @@ flowchart LR
 | `app/workflow_registry.py` | Counter 系 `ver 2.0` 手順（モード・ステップ①〜⑤・スクリプト・PDF パターン・Config・writer）の宣言的定義 |
 | `app/services/calib_map_service.py` | `calib_run_map.py` ラッパー、モード自動判定、前後有効 run 算出、ステップ評価・PDF 探索 |
 | `app/services/config_service.py` | 全 6 種フィット範囲設定のパース・バリデーション・コメント保持シリアライズ・バックアップ付き原子書き込み |
-| `app/services/param_writer_service.py` | `param_writer.py` の読み取り専用差分プレビューと許可リスト付きコマンド構築 |
-| `app/services/job_monitor_service.py` | `runmanager/stat/*.json`（`fcntl.LOCK_SH` 共有ロック付き）・`tmux list-sessions`・`Submitter.py --dry-run` |
+| `app/services/param_writer_service.py` | `param_writer.py` の許可リスト検証とコマンド構築 |
+| `app/services/job_monitor_service.py` | `tmux list-sessions`・`runmanager/stat/*.json`（`fcntl.LOCK_SH` 共有ロック付き）・`bjobs -w` の読み取り専用監視と「実行中のジョブ」集約（GUI 再起動後も検出可能） |
+| `app/services/submitter_job_service.py` | Submitter 専用の並行プロセス管理・重複 `(run, key)` 起動ガード・個別ログ永続化（`gui/.cache/logs/submitter_*.log`）・監視停止 |
 | `app/services/web_runner_service.py` | 単一子プロセスの実行管理・増分ログバッファ・`gui/.cache/logs/gui_YYYYmmdd.log` への自動永続化 |
 | `app/web/server.py` | ループバック限定 `ThreadingHTTPServer` と REST JSON API / 静的・成果物配信 |
 | `app/web/static/{index.html,styles.css,app.js}` | 外部依存ゼロのフロントエンド UI |
@@ -112,17 +115,18 @@ flowchart LR
 |---|---|---|---|
 | `GET` | `/` | Web UI 本体（`index.html`） | — |
 | `GET` | `/static/<rel>` | CSS / JS 配信 | `app/web/static/` 内限定 |
-| `GET` | `/api/workflow?run=<int>[&mode=<id>][&since=<offset>]` | 自動判定結果・ステップ・検出 PDF・`prev/next_valid_run`・runner 増分状態 | `mode` 省略時は自動判定、`since` でログ重複を防止 |
+| `GET` | `/api/workflow?run=<int>[&mode=<id>][&since=<offset>]` | 自動判定結果・ステップ・検出 PDF・`prev/next_valid_run`・runner 増分状態・`submitter_summary` | `mode` 省略時は自動判定、`since` でログ重複を防止 |
 | `GET` | `/api/config?rel_path=<path>` | 設定ファイル（なければ template）の読み込み | 許可された 6 種のみ |
 | `GET` | `/api/config/template?rel_path=<path>` | テンプレート読み込み | リセット用 |
-| `GET` | `/api/jobs` | `runmanager/stat/*.json` と `tmux` セッション一覧 | オンデマンド取得 |
+| `GET` | `/api/jobs` | `実行中のジョブ`（`tmux` / `runmanager/stat` / `bjobs` 集約）・LSF サマリ・`runmanager/stat/*.json`・`tmux` セッション一覧 | オンデマンド取得（表示中は 5 秒ポーリング） |
+| `GET` | `/api/submitter/jobs` | 実行中ジョブ一覧・GUI Submitter 一覧・サマリ | `bjobs` 非呼び出し（軽量ポーリング用） |
+| `GET` | `/api/submitter/log?job_id=<id>` | 指定 Submitter ジョブのメタデータとログ全文 | 未知 ID は 404 |
 | `GET` | `/api/runner/status?since=<offset>` | 実行状態と増分ログチャンク | 実行中のみ 500ms ポーリング |
 | `GET` | `/api/artifact?path=<abs>` | PDF / PNG / TXT をインライン配信 | `output/pdf`, `output/txt` 内限定 |
 | `POST` | `/api/config/save` | バリデーション＋バックアップ＋原子保存 | `mode: "structured" \| "raw"` |
 | `POST` | `/api/workflow/run-script` | ワークフロースクリプト実行 | `WORKFLOW_SCRIPTS_BY_ID` 限定 |
-| `POST` | `/api/submitter/dry-run` | `Submitter.py --dry-run` 実行 | 確認モーダル用 |
-| `POST` | `/api/submitter/launch` | `Submitter.py` 実行 | ユーザー承認後に呼び出し |
-| `POST` | `/api/param-writer/preview` | `param_writer` 読み取り専用差分プレビュー | ファイル変更・git 実行なし |
+| `POST` | `/api/submitter/launch` | `Submitter.py` を `SubmitterJobService` で並行実行 | ユーザー承認後・重複 `(run, key)` は 409 |
+| `POST` | `/api/submitter/stop` | 指定 Submitter 監視プロセスへ `SIGTERM`（3秒後 `SIGKILL`） | `tmux` / LSF ジョブは継続 |
 | `POST` | `/api/param-writer/run` | `param_writer.py` 実行 | 許可リスト限定・確認モーダル必須 |
 | `POST` | `/api/runner/stop` | 実行中プロセスへ `SIGTERM`（3秒後 `SIGKILL`） | — |
 | `POST` | `/api/runner/clear` | メモリ内ログバッファをクリア | ログファイルは保持 |
@@ -131,12 +135,12 @@ flowchart LR
 
 ## 6. UI / UX 設計
 
-- **スリム 1 行ヘッダー（44px）**: `Run:`（`◀` / テキスト入力 / `▶` / `適用`）、自動判定モードバッジ、`更新`、`Jobs`、`Log`（実行状態バッジ付き）、実行中のみ `停止`。
+- **スリム 1 行ヘッダー（44px）**: `Run:`（`◀` / テキスト入力 / `▶` / `適用`）、自動判定モードバッジ、`更新`、`Jobs`（Submitter 実行中は件数バッジ表示）、`Log`（実行状態バッジ付き）、実行中のみ `停止`。
 - **2 カラム構成（左 430px / 右 残り全幅）**:
   - 左ペイン（通常時）: ステップカード（`.step-card` は `flex: 0 0 auto; overflow: visible;` で下部切れを防止）。各ステップ内に `1. Submitter` → `2. スクリプト実行` → `3. PDF確認 / フィット範囲` → `4. param_writer` を縦配置し、実行コマンドをそのままボタン表記にする。
   - 左ペイン（編集時）: `フィット範囲` クリックで手順リストと入れ替わり、**右側の PDF を拡大・スクロールしたまま編集可能**。`← 戻る` または Run 変更で手順リストに復帰。
   - 右ペイン: ブラウザ標準 PDF ビューア（`<iframe src="/api/artifact?...">`）を全高で配置。`PDF最大化` で画面幅 100% 表示が可能。
-- **オンデマンドモーダル**: Console Log・Jobs・Submitter 確認・`param_writer` 確認はクリック時のみ `<dialog>` で表示し、通常作業時の画面領域を圧迫しない。
+- **オンデマンドモーダル**: Console Log・Jobs（`実行中のジョブ` / LSF サマリ / `runmanager/stat` / `tmux`）・Submitter ログ・Submitter 確認・`param_writer` 確認はクリック時のみ `<dialog>` で表示し、通常作業時の画面領域を圧迫しない。
 
 ---
 
@@ -160,10 +164,12 @@ flowchart LR
 ### ユニットテスト（`gui/tests/`）
 - `test_calib_map_service.py`: 実 TOML 解決、モード自動判定、`prev/next_valid_run`、`evaluate_counter_workflow`（`run 7000` / `run 7361` PDF 検出）
 - `test_config_service.py`: 全 6 種 Config のテンプレートフォールバック・保存＋バックアップ・異常値拒否
-- `test_job_monitor_service.py`: `runmanager/stat/*.json` 集計・欠損ディレクトリ
-- `test_web_server.py`: ループバック制限、Origin 拒否、パストラバーサル拒否、モード自動判定、増分ログ（重複防止）、`param_writer` 読み取り専用プレビュー、ログファイル出力
+- `test_job_monitor_service.py`: `runmanager/stat/*.json` 集計（`singlerun.py` 実ステータス対応）・欠損ディレクトリ・GUI 再起動後の実行中ジョブ検出・`bjobs` フォールバック
+- `test_submitter_job_service.py`: Submitter 並行実行・完了ステータス・重複 `(run, key)` 起動拒否・監視停止
+- `test_web_server.py`: ループバック制限、Origin 拒否、パストラバーサル拒否、モード自動判定、増分ログ（重複防止）、Submitter ジョブ API、`param_writer` 許可リスト検証・コマンド構築、ログファイル出力
 
 ### 今後の拡張候補
-1. **`stage_from_tape.py` 連携**: 上部バーまたは専用モーダルから `--dry-run` 確認付きでテープ滞在状況チェック・ステージング申請を行う。
-2. **SDC / CATCH への展開**: `workflow_registry.py` に検出器ごとのモード判定ルール・ステップ定義・Config スキーマ・`param_writer` allowlist を追加する形で横展開可能。
-3. **実行中・完了状態の永続表示**: `output/txt` や `output/pdf` の更新時刻に応じたステップ進捗バッジや、前回の `run` 番号の記憶（`localStorage` 等）。
+1. **GUI 終了後も機能する Submitter 完了メール通知**: `Submitter.py --notify` 連携など、GUI プロセスを閉じても完了通知が届く構成での実装。
+2. **`stage_from_tape.py` 連携**: 上部バーまたは専用モーダルから `--dry-run` 確認付きでテープ滞在状況チェック・ステージング申請を行う。
+3. **SDC / CATCH への展開**: `workflow_registry.py` に検出器ごとのモード判定ルール・ステップ定義・Config スキーマ・`param_writer` allowlist を追加する形で横展開可能。
+4. **実行中・完了状態の永続表示**: `output/txt` や `output/pdf` の更新時刻に応じたステップ進捗バッジや、前回の `run` 番号の記憶（`localStorage` 等）。

@@ -1,17 +1,37 @@
-"""Monitor runmanager status JSON files, tmux sessions, and dry-run Submitter.py."""
+"""Read-only monitor for runmanager status JSON files and tmux sessions."""
 
 from __future__ import annotations
 
 import fcntl
 import json
+import re
 import shutil
 import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from app.paths import RepoPaths
+
+_TMUX_SUBMITTER_RE = re.compile(r"^job_(\d+)_([0-9a-fA-F]+)_(\d+)$")
+_STAT_SUBMITTER_RE = re.compile(
+    r"^runlist_(.+?)_(production|others)_(\d+)_(\d+)_([0-9a-fA-F]+)_(\d+)\.json$"
+)
+_ERROR_STATES = ("ERROR", "FAIL", "FAILED", "TERM", "TERMINATED", "EXIT")
+_ACTIVE_STATES = (
+    "RUN",
+    "RUNNING",
+    "SUBMIT",
+    "PEND",
+    "PENDING",
+    "INIT",
+    "PURGED",
+    "STAGED",
+    "BJOB-RUNNING",
+    "BJOB-DONE",
+    "MERGING",
+)
+_ACTIVE_OVERALL_STATES = set(_ACTIVE_STATES)
 
 
 def _summarize_stat_payload(data: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
@@ -37,15 +57,15 @@ def _summarize_stat_payload(data: dict[str, Any]) -> tuple[str, list[dict[str, A
         return "EMPTY", runs
     if len(counts) == 1:
         return next(iter(counts)), runs
-    if any(k in counts for k in ("ERROR", "FAIL", "FAILED", "TERM")):
+    if any(k in counts for k in _ERROR_STATES):
         return "ERROR", runs
-    if any(k in counts for k in ("RUN", "RUNNING", "SUBMIT", "PEND", "PENDING", "INIT")):
+    if any(k in counts for k in _ACTIVE_STATES):
         return "RUNNING", runs
     return "MIXED", runs
 
 
 class JobMonitorService:
-    """Read-only monitoring of runmanager stat files and tmux sessions, plus Submitter --dry-run."""
+    """Read-only monitoring of runmanager stat files and tmux sessions."""
 
     def __init__(self, paths: RepoPaths) -> None:
         self.paths = paths
@@ -196,38 +216,197 @@ class JobMonitorService:
             "error": "",
         }
 
-    def dry_run_submitter(self, run_number: int, key: str) -> dict[str, Any]:
-        script = self.paths.script_dir / "Submitter.py"
-        cmd = [sys.executable, str(script), str(int(run_number)), key, "--dry-run"]
-        command_str = f"python3 script/Submitter.py {int(run_number)} {key} --dry-run"
-        if not script.is_file():
-            return {
-                "ok": False,
-                "exit_code": -1,
-                "command": command_str,
-                "output": f"Submitter.py not found: {script}",
-            }
+    def list_lsf_jobs(self) -> dict[str, Any]:
+        if shutil.which("bjobs") is None:
+            return {"available": False, "total": 0, "counts": {}, "jobs": [], "error": ""}
         try:
             proc = subprocess.run(
-                cmd,
-                cwd=str(self.paths.repo_root),
+                ["bjobs", "-w"],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=5,
             )
-            output = "\n".join(
-                part for part in (proc.stdout.strip(), proc.stderr.strip()) if part
-            )
-            return {
-                "ok": proc.returncode == 0,
-                "exit_code": proc.returncode,
-                "command": command_str,
-                "output": output or "(no output)",
-            }
         except (OSError, subprocess.SubprocessError) as exc:
+            return {"available": True, "total": 0, "counts": {}, "jobs": [], "error": str(exc)}
+
+        combined = "\n".join(p for p in (proc.stdout.strip(), proc.stderr.strip()) if p)
+        if "no unfinished job found" in combined.lower():
+            return {"available": True, "total": 0, "counts": {}, "jobs": [], "error": ""}
+        if proc.returncode != 0:
             return {
-                "ok": False,
-                "exit_code": -1,
-                "command": command_str,
-                "output": str(exc),
+                "available": True,
+                "total": 0,
+                "counts": {},
+                "jobs": [],
+                "error": proc.stderr.strip() or proc.stdout.strip() or f"bjobs exit={proc.returncode}",
             }
+
+        jobs: list[dict[str, Any]] = []
+        counts: dict[str, int] = {}
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 7 or not parts[0].isdigit():
+                continue
+            stat = parts[2]
+            counts[stat] = counts.get(stat, 0) + 1
+            jobs.append(
+                {
+                    "job_id": parts[0],
+                    "user": parts[1],
+                    "stat": stat,
+                    "queue": parts[3],
+                    "exec_host": parts[5],
+                    "job_name": parts[6],
+                    "submit_time": " ".join(parts[7:]) if len(parts) >= 8 else "",
+                }
+            )
+        return {
+            "available": True,
+            "total": len(jobs),
+            "counts": counts,
+            "jobs": jobs,
+            "error": "",
+        }
+
+    def list_active_jobs(
+        self,
+        gui_submitter_jobs: list[dict[str, Any]] | None = None,
+        include_bjobs: bool = False,
+    ) -> dict[str, Any]:
+        tmux = self.list_tmux_sessions()
+        stats = self.read_runmanager_stats(limit=50)
+
+        stat_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        for entry in stats.get("jobs", []):
+            match = _STAT_SUBMITTER_RE.match(str(entry.get("name", "")))
+            if match:
+                program, run_type, first_run, last_run, batch, idx = match.groups()
+                stat_by_key[(batch, idx)] = {
+                    "program": program,
+                    "run_type": run_type,
+                    "first_run": first_run,
+                    "last_run": last_run,
+                    "entry": entry,
+                }
+
+        gui_active = [j for j in (gui_submitter_jobs or []) if j.get("running")]
+        gui_by_run: dict[int, str] = {}
+        for j in gui_active:
+            try:
+                run_no = int(j["run_number"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            gui_by_run.setdefault(run_no, str(j.get("job_id", "")))
+
+        active_jobs: list[dict[str, Any]] = []
+        tmux_runs: set[int] = set()
+
+        for sess in tmux.get("sessions", []):
+            sess_name = str(sess.get("name", ""))
+            match = _TMUX_SUBMITTER_RE.match(sess_name)
+            if not match:
+                continue
+            run_no = int(match.group(1))
+            batch = match.group(2)
+            idx = match.group(3)
+            tmux_runs.add(run_no)
+            stat_info = stat_by_key.get((batch, idx))
+            if stat_info is not None:
+                entry = stat_info["entry"]
+                name = stat_info["program"]
+                status = str(entry.get("overall", "RUNNING"))
+                summary = str(entry.get("summary", ""))
+                updated_at = str(entry.get("mtime", sess.get("created", "")))
+            else:
+                name = "Submitter"
+                status = "STARTING"
+                summary = "起動中 (runmanager stat 待機)"
+                updated_at = str(sess.get("created", ""))
+
+            active_jobs.append(
+                {
+                    "id": sess_name,
+                    "source": "tmux",
+                    "run_number": run_no,
+                    "name": name,
+                    "status": status,
+                    "started_at": str(sess.get("created", "")),
+                    "updated_at": updated_at,
+                    "summary": summary,
+                    "session": sess_name,
+                    "gui_job_id": gui_by_run.get(run_no, ""),
+                }
+            )
+
+        for j in gui_active:
+            try:
+                run_no = int(j["run_number"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if run_no in tmux_runs:
+                continue
+            active_jobs.append(
+                {
+                    "id": str(j.get("job_id", "")),
+                    "source": "gui",
+                    "run_number": run_no,
+                    "name": str(j.get("key", "Submitter")),
+                    "status": "STARTING",
+                    "started_at": str(j.get("started_at", "")),
+                    "updated_at": f"{j.get('elapsed_sec', 0)}s",
+                    "summary": str(j.get("last_line") or "Submitter 起動中..."),
+                    "session": "-",
+                    "gui_job_id": str(j.get("job_id", "")),
+                }
+            )
+
+        for entry in stats.get("jobs", []):
+            name = str(entry.get("name", ""))
+            if _STAT_SUBMITTER_RE.match(name):
+                continue
+            overall = str(entry.get("overall", ""))
+            if overall in _ACTIVE_OVERALL_STATES:
+                active_jobs.append(
+                    {
+                        "id": name,
+                        "source": "runmanager",
+                        "run_number": None,
+                        "name": name,
+                        "status": overall,
+                        "started_at": str(entry.get("mtime", "")),
+                        "updated_at": str(entry.get("mtime", "")),
+                        "summary": str(entry.get("summary", "")),
+                        "session": "-",
+                        "gui_job_id": "",
+                    }
+                )
+
+        if include_bjobs:
+            lsf = self.list_lsf_jobs()
+        else:
+            lsf = {"available": False, "total": 0, "counts": {}, "jobs": [], "error": ""}
+
+        if not active_jobs and lsf["jobs"]:
+            for job in lsf["jobs"][:30]:
+                active_jobs.append(
+                    {
+                        "id": f"bjobs_{job['job_id']}",
+                        "source": "bjobs",
+                        "run_number": None,
+                        "name": str(job.get("job_name", "")),
+                        "status": str(job.get("stat", "")),
+                        "started_at": str(job.get("submit_time", "")),
+                        "updated_at": str(job.get("submit_time", "")),
+                        "summary": f"JOBID {job['job_id']} / queue {job['queue']}",
+                        "session": str(job.get("exec_host", "-")),
+                        "gui_job_id": "",
+                    }
+                )
+
+        return {
+            "active_jobs": active_jobs,
+            "active_count": len(active_jobs),
+            "lsf": lsf,
+            "jobs": stats,
+            "tmux": tmux,
+        }

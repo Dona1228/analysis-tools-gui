@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Counter Calibration GUI</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5">
+  <link rel="stylesheet" href="/static/styles.css?v=8">
 </head>
 <body>
   <div class="app-shell">
@@ -109,9 +109,9 @@
         <h3>Submitter 実行確認</h3>
         <button id="submit-close-btn" class="btn btn-sm">閉じる</button>
       </div>
+      <div class="small-bold">以下のコマンドを実行しますか？</div>
       <input id="submit-cmd-input" type="text" readonly class="mono-input">
-      <div id="submit-dry-status" class="small-bold"></div>
-      <pre id="submit-dry-output" class="confirm-pre"></pre>
+      <div class="submit-hint">Submitter はバックグラウンドで並行実行されます。進捗・ログは上部の「Jobs」から確認できます。</div>
       <div class="modal-footer">
         <button id="submit-cancel-btn" class="btn">キャンセル</button>
         <button id="submit-confirm-btn" class="btn btn-primary">Submitter 実行</button>
@@ -129,10 +129,8 @@
       <div class="banner banner-warn">
         共有の <code>param/</code> ファイルを書き換え、<code>gitpush.py</code> でコミット・プッシュします。内容を確認してから実行してください。
       </div>
+      <div class="small-bold">以下のコマンドを実行しますか？</div>
       <input id="writer-cmd-input" type="text" readonly class="mono-input">
-      <div id="writer-summary" class="writer-summary"></div>
-      <div id="writer-warnings" class="banner banner-err hidden"></div>
-      <pre id="writer-diff-output" class="confirm-pre"></pre>
       <div class="modal-footer">
         <button id="writer-cancel-btn" class="btn">キャンセル</button>
         <button id="writer-confirm-btn" class="btn btn-danger">param_writer 実行</button>
@@ -148,6 +146,20 @@
         <span class="spacer"></span>
         <button id="jobs-refresh-btn" class="btn btn-sm">更新</button>
         <button id="jobs-close-btn" class="btn btn-sm">閉じる</button>
+      </div>
+      <div class="submitter-jobs-section">
+        <div class="section-head-row">
+          <h4>実行中のジョブ</h4>
+          <span id="lsf-summary-badge" class="lsf-badge hidden"></span>
+        </div>
+        <div class="table-wrap submitter-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Run</th><th>ジョブ名</th><th>状態</th><th>進捗 / 概要</th><th>開始 / 更新</th><th>セッション / 操作</th></tr>
+            </thead>
+            <tbody id="active-jobs-tbody"></tbody>
+          </table>
+        </div>
       </div>
       <div class="jobs-grid">
         <div>
@@ -174,6 +186,21 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=5"></script>
+  <!-- Submitter Job Log Modal -->
+  <dialog id="submitter-log-dialog" class="modal modal-wide">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h3 id="submitter-log-title">Submitter ログ</h3>
+        <span id="submitter-log-path" class="log-path"></span>
+        <span class="spacer"></span>
+        <button id="submitter-log-refresh-btn" class="btn btn-sm">更新</button>
+        <button id="submitter-log-copy-btn" class="btn btn-sm">コピー</button>
+        <button id="submitter-log-close-btn" class="btn btn-sm">閉じる</button>
+      </div>
+      <pre id="submitter-log-output" class="log-output"></pre>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

@@ -17,6 +17,7 @@ from app.services.calib_map_service import CalibMapService
 from app.services.config_service import ConfigService, ConfigValidationError
 from app.services.job_monitor_service import JobMonitorService
 from app.services.param_writer_service import ParamWriterService
+from app.services.submitter_job_service import SubmitterJobService
 from app.services.web_runner_service import WebRunnerService
 from app.workflow_registry import (
     COUNTER_SUBMITTER_OPTIONS,
@@ -82,6 +83,20 @@ class WebAppContext:
         self.job_monitor = JobMonitorService(paths)
         self.param_writer = ParamWriterService(paths)
         self.runner = WebRunnerService(paths)
+        self.submitter_jobs = SubmitterJobService(paths)
+
+    def active_summary(self) -> dict[str, Any]:
+        gui_jobs = self.submitter_jobs.list_jobs()
+        gui_summary = self.submitter_jobs.summary_counts()
+        snapshot = self.job_monitor.list_active_jobs(
+            gui_submitter_jobs=gui_jobs, include_bjobs=False
+        )
+        return {
+            "running": snapshot["active_count"],
+            "gui_running": gui_summary["running"],
+            "total": gui_summary["total"],
+            "active_keys": gui_summary["active_keys"],
+        }
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -177,6 +192,7 @@ class _Handler(BaseHTTPRequestHandler):
                 since = q_int("since", 0)
                 wf = self.ctx.calib_map.evaluate_counter_workflow(run_no, mode=mode)
                 wf["runner"] = self.ctx.runner.status(since=since)
+                wf["submitter_summary"] = self.ctx.active_summary()
                 self._send_json(HTTPStatus.OK, wf)
                 return
 
@@ -193,9 +209,58 @@ class _Handler(BaseHTTPRequestHandler):
                 return
 
             if route == "/api/jobs":
-                jobs = self.ctx.job_monitor.read_runmanager_stats()
-                tmux = self.ctx.job_monitor.list_tmux_sessions()
-                self._send_json(HTTPStatus.OK, {"jobs": jobs, "tmux": tmux})
+                gui_jobs = self.ctx.submitter_jobs.list_jobs()
+                gui_summary = self.ctx.submitter_jobs.summary_counts()
+                snapshot = self.ctx.job_monitor.list_active_jobs(
+                    gui_submitter_jobs=gui_jobs, include_bjobs=True
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "jobs": snapshot["jobs"],
+                        "tmux": snapshot["tmux"],
+                        "active_jobs": snapshot["active_jobs"],
+                        "active_count": snapshot["active_count"],
+                        "lsf": snapshot["lsf"],
+                        "submitter": gui_jobs,
+                        "submitter_summary": {
+                            "running": snapshot["active_count"],
+                            "gui_running": gui_summary["running"],
+                            "total": gui_summary["total"],
+                            "active_keys": gui_summary["active_keys"],
+                        },
+                    },
+                )
+                return
+
+            if route == "/api/submitter/jobs":
+                gui_jobs = self.ctx.submitter_jobs.list_jobs()
+                gui_summary = self.ctx.submitter_jobs.summary_counts()
+                snapshot = self.ctx.job_monitor.list_active_jobs(
+                    gui_submitter_jobs=gui_jobs, include_bjobs=False
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "jobs": gui_jobs,
+                        "active_jobs": snapshot["active_jobs"],
+                        "summary": {
+                            "running": snapshot["active_count"],
+                            "gui_running": gui_summary["running"],
+                            "total": gui_summary["total"],
+                            "active_keys": gui_summary["active_keys"],
+                        },
+                    },
+                )
+                return
+
+            if route == "/api/submitter/log":
+                job_id = q_str("job_id", "").strip()
+                if not job_id:
+                    raise ValueError("Missing job_id")
+                self._send_json(
+                    HTTPStatus.OK, self.ctx.submitter_jobs.get_log(job_id)
+                )
                 return
 
             if route == "/api/runner/status":
@@ -285,14 +350,6 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if route == "/api/param-writer/preview":
-                run_no = int(body.get("run_number", 0))
-                param_type = str(body.get("param_type", ""))
-                detector = str(body.get("detector", ""))
-                preview = self.ctx.param_writer.preview_write(run_no, param_type, detector)
-                self._send_json(HTTPStatus.OK, preview)
-                return
-
             if route == "/api/param-writer/run":
                 run_no = int(body.get("run_number", 0))
                 param_type = str(body.get("param_type", ""))
@@ -306,36 +363,37 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if route == "/api/submitter/dry-run":
-                run_no = int(body.get("run_number", 0))
-                key = str(body.get("key", ""))
-                if key not in SUBMITTER_KEY_SET:
-                    raise ValueError(f"Unsupported Submitter key: {key}")
-                dry = self.ctx.job_monitor.dry_run_submitter(run_no, key)
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "run_number": run_no,
-                        "key": key,
-                        "launch_command": f"python3 script/Submitter.py {run_no} {key}",
-                        **dry,
-                    },
-                )
-                return
-
             if route == "/api/submitter/launch":
                 run_no = int(body.get("run_number", 0))
                 key = str(body.get("key", ""))
                 if key not in SUBMITTER_KEY_SET:
                     raise ValueError(f"Unsupported Submitter key: {key}")
-                script = self.ctx.paths.script_dir / "Submitter.py"
-                label = f"Submitter {key} (run {run_no})"
-                ok, msg = self.ctx.runner.start(
-                    [sys.executable, str(script), str(run_no), key], label
-                )
+                ok, msg, job = self.ctx.submitter_jobs.launch(run_no, key)
                 self._send_json(
                     HTTPStatus.OK if ok else HTTPStatus.CONFLICT,
-                    {"ok": ok, "message": msg, "runner": self.ctx.runner.status(since=0)},
+                    {
+                        "ok": ok,
+                        "message": msg,
+                        "job": job,
+                        "submitter_jobs": self.ctx.submitter_jobs.list_jobs(),
+                        "submitter_summary": self.ctx.active_summary(),
+                    },
+                )
+                return
+
+            if route == "/api/submitter/stop":
+                job_id = str(body.get("job_id", "")).strip()
+                if not job_id:
+                    raise ValueError("Missing job_id")
+                ok, msg = self.ctx.submitter_jobs.stop(job_id)
+                self._send_json(
+                    HTTPStatus.OK if ok else HTTPStatus.CONFLICT,
+                    {
+                        "ok": ok,
+                        "message": msg,
+                        "jobs": self.ctx.submitter_jobs.list_jobs(),
+                        "summary": self.ctx.active_summary(),
+                    },
                 )
                 return
 
@@ -358,9 +416,15 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
 
 
+class _WebServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer subclass exposing the shared WebAppContext."""
+
+    ctx: WebAppContext
+
+
 def create_server(
     paths: RepoPaths, host: str = "127.0.0.1", port: int = 8765
-) -> ThreadingHTTPServer:
+) -> _WebServer:
     """Create a loopback-only ThreadingHTTPServer bound to 127.0.0.1."""
     safe_host = validate_loopback_host(host)
     ctx = WebAppContext(paths)
@@ -369,7 +433,9 @@ def create_server(
         pass
 
     BoundHandler.ctx = ctx
-    return ThreadingHTTPServer((safe_host, int(port)), BoundHandler)
+    server = _WebServer((safe_host, int(port)), BoundHandler)
+    server.ctx = ctx
+    return server
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -437,6 +503,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nShutting down Web UI...")
     finally:
+        server.ctx.submitter_jobs.stop_all()
         server.server_close()
     return 0
 
