@@ -28,7 +28,7 @@ cd ~/analysis-tools/gui
 - **VS Code Remote-SSH**: 自動転送されるポート `8765` を開き、ブラウザで `http://127.0.0.1:8765/`
 - **通常の SSH ターミナル**: 手元 PC から許可されたワークサーバーへ転送してから `http://127.0.0.1:8765/`
   ```bash
-  ssh -N -L 8765:127.0.0.1:8765 <work-server-host>
+  ssh -L 8765:127.0.0.1:8765 <work-server-host>
   ```
 - **ポート変更**: ポート `8765` が使用中の場合は `GUI_PORT=8766 ./launch.sh` で起動できます。
 
