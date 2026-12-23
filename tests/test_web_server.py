@@ -240,10 +240,55 @@ def test_web_server_endpoints_and_security(tmp_path: Path) -> None:
             assert wf_bad["steps"] == []
             assert wf_bad["error"] != ""
 
-        # ParamWriterService allowlist & command construction
+        # ParamWriterService allowlist & command construction (including 4th arg input_run)
         pw_cmd = server.ctx.param_writer.build_command(7000, "HDPRM", "RF")
         assert pw_cmd[-3:] == ["7000", "HDPRM", "RF"]
         assert Path(pw_cmd[1]).name == "param_writer.py"
+        pw_cmd4 = server.ctx.param_writer.build_command(7937, "USER", "RF", input_run=7677)
+        assert pw_cmd4[-4:] == ["7937", "USER", "RF", "7677"]
+
+        # POST /api/config/convert (Form <-> Raw round-trip, zero side effect)
+        conv_raw_req = urllib.request.Request(
+            f"{base}/api/config/convert",
+            data=json.dumps(
+                {
+                    "rel_path": "RF/rf_fit_conf.txt",
+                    "direction": "to_raw",
+                    "structured": cfg["structured"],
+                    "base_raw_text": cfg["raw_text"],
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(conv_raw_req) as resp:
+            conv_raw = json.loads(resp.read().decode("utf-8"))
+            assert conv_raw["ok"] is True
+            assert "peak_rank" in conv_raw["raw_text"]
+
+        # POST /api/workflow/run-script rejects missing output dir (no auto-mkdir)
+        miss_script_req = urllib.request.Request(
+            f"{base}/api/workflow/run-script",
+            data=json.dumps({"script_id": "rf_01", "run_arg": 7029, "since": 0}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_missing_dir:
+            urllib.request.urlopen(miss_script_req)
+        assert exc_missing_dir.value.code == 400
+        assert not (paths.output_pdf_dir / "run07029").exists()
+
+        # POST /api/runner/clear returns monotonic next_offset
+        clear_req = urllib.request.Request(
+            f"{base}/api/runner/clear",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(clear_req) as resp:
+            cleared = json.loads(resp.read().decode("utf-8"))
+            assert cleared["ok"] is True
+            assert isinstance(cleared["next_offset"], int)
 
         bad_pw_req = urllib.request.Request(
             f"{base}/api/param-writer/run",
@@ -265,7 +310,7 @@ def test_web_server_endpoints_and_security(tmp_path: Path) -> None:
             wf_log2 = json.loads(resp.read().decode("utf-8"))
             assert wf_log2["runner"]["log_chunk"] == ""
 
-        # Cross-origin POST rejected
+        # Cross-origin POST rejected; IPv6 loopback Host/Origin accepted; bad Host rejected
         bad_origin_req = urllib.request.Request(
             f"{base}/api/runner/clear",
             data=b"{}",
@@ -278,6 +323,27 @@ def test_web_server_endpoints_and_security(tmp_path: Path) -> None:
         with pytest.raises(urllib.error.HTTPError) as exc_info2:
             urllib.request.urlopen(bad_origin_req)
         assert exc_info2.value.code == 403
+
+        ipv6_req = urllib.request.Request(
+            f"{base}/api/runner/clear",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Host": f"[::1]:{port}",
+                "Origin": f"http://[::1]:{port}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(ipv6_req) as resp:
+            assert resp.status == 200
+
+        bad_host_req = urllib.request.Request(
+            f"{base}/api/jobs",
+            headers={"Host": "evil.example.com"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_bad_host:
+            urllib.request.urlopen(bad_host_req)
+        assert exc_bad_host.value.code == 403
     finally:
         server.shutdown()
         server.server_close()

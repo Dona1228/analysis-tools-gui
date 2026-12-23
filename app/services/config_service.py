@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -90,10 +92,22 @@ _TOF_TIME_LIMITS: dict[str, tuple[float, float]] = {
     "tof_stof_fit_range": (-5.0, 25.0),
     "tof_cstof_fit_range": (-5.0, 15.0),
 }
+_MODE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 class ConfigValidationError(ValueError):
     """Raised when config content fails structural or numeric validation."""
+
+
+def _validate_mode_name(raw: Any, label: str = "mode") -> str:
+    mode = str(raw if raw is not None else "").strip()
+    if not mode:
+        raise ConfigValidationError(f"{label}: mode name must not be empty.")
+    if mode == "mode" or not _MODE_NAME_RE.match(mode):
+        raise ConfigValidationError(
+            f"{label}: invalid mode name {mode!r} (use A-Z, a-z, 0-9, '_', '-')"
+        )
+    return mode
 
 
 def _split_comment(line: str) -> tuple[str, str]:
@@ -110,6 +124,8 @@ def _parse_number(raw: Any, key: str, as_int: bool = False) -> int | float:
         val = float(str(raw).strip())
     except (ValueError, TypeError) as exc:
         raise ConfigValidationError(f"{key}: invalid number {raw!r}") from exc
+    if not math.isfinite(val):
+        raise ConfigValidationError(f"{key}: non-finite number {raw!r}")
     if as_int:
         if not val.is_integer():
             raise ConfigValidationError(f"{key}: expected integer, got {raw!r}")
@@ -213,7 +229,7 @@ class ConfigService:
         scalars: dict[str, dict[str, Any]] = {}
         in_mode_table = False
 
-        for line in raw_text.splitlines():
+        for lineno, line in enumerate(raw_text.splitlines(), start=1):
             code, comment = _split_comment(line)
             parts = code.split()
             if not parts:
@@ -222,25 +238,38 @@ class ConfigService:
             if parts[0] == "mode":
                 in_mode_table = True
                 continue
-            if in_mode_table and len(parts) == 2:
-                try:
-                    val = float(parts[1])
-                    modes.append({"mode": parts[0], "bunch_interval": val})
-                    continue
-                except ValueError:
-                    in_mode_table = False
-            if len(parts) >= 2 and parts[0] in _RF_FIT_KEY_TYPES:
-                key = parts[0]
-                as_int = _RF_FIT_KEY_TYPES[key] == "int"
-                val = _parse_number(parts[1], key, as_int=as_int)
-                scalars[key] = {
-                    "value": val,
-                    "comment": comment.strip(),
-                }
+            if in_mode_table and parts[0] in _RF_FIT_KEY_TYPES:
+                in_mode_table = False
+            if in_mode_table:
+                if len(parts) != 2:
+                    raise ConfigValidationError(
+                        f"Line {lineno}: expected 'mode bunch_interval', got {code.strip()!r}"
+                    )
+                mode_name = _validate_mode_name(parts[0], f"line {lineno} mode")
+                val = float(_parse_number(parts[1], f"{mode_name}.bunch_interval"))
+                modes.append({"mode": mode_name, "bunch_interval": val})
+                continue
+            if len(parts) != 2 or parts[0] not in _RF_FIT_KEY_TYPES:
+                raise ConfigValidationError(
+                    f"Line {lineno}: unexpected entry {code.strip()!r}"
+                )
+            key = parts[0]
+            as_int = _RF_FIT_KEY_TYPES[key] == "int"
+            val = _parse_number(parts[1], f"line {lineno} {key}", as_int=as_int)
+            scalars[key] = {
+                "value": val,
+                "comment": comment.strip(),
+            }
+
+        missing = [k for k in _RF_FIT_KEY_TYPES if k not in scalars]
+        if missing:
+            raise ConfigValidationError(
+                f"Missing required key(s) in rf_fit_conf.txt: {', '.join(missing)}"
+            )
 
         scalar_list = []
         for key, dtype, desc in RF_FIT_SCALAR_KEYS:
-            entry = scalars.get(key, {"value": 0 if dtype == "int" else 0.0, "comment": ""})
+            entry = scalars[key]
             scalar_list.append(
                 {
                     "key": key,
@@ -254,7 +283,7 @@ class ConfigService:
     def _parse_rf_phc_param(self, raw_text: str) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
         in_table = False
-        for line in raw_text.splitlines():
+        for lineno, line in enumerate(raw_text.splitlines(), start=1):
             code, _ = _split_comment(line)
             parts = code.split()
             if not parts:
@@ -263,13 +292,27 @@ class ConfigService:
             if parts[0] == "mode":
                 in_table = True
                 continue
-            if in_table and len(parts) == len(RF_PHC_COLUMNS):
-                row: dict[str, Any] = {"mode": parts[0]}
+            if in_table:
+                if parts[0] == "root_file" and len(parts) == 2:
+                    in_table = False
+                    continue
+                if len(parts) != len(RF_PHC_COLUMNS):
+                    raise ConfigValidationError(
+                        f"Line {lineno}: expected {len(RF_PHC_COLUMNS)} columns in RF PHC table, got {len(parts)} ({code.strip()!r})"
+                    )
+                mode_name = _validate_mode_name(parts[0], f"line {lineno} mode")
+                row: dict[str, Any] = {"mode": mode_name}
                 for col, token in zip(RF_PHC_COLUMNS[1:], parts[1:]):
                     row[col] = _parse_number(
-                        token, f"{parts[0]}.{col}", as_int=col in _RF_PHC_INT_COLS
+                        token, f"{mode_name}.{col}", as_int=col in _RF_PHC_INT_COLS
                     )
                 rows.append(row)
+                continue
+            if parts[0] == "root_file" and len(parts) == 2:
+                continue
+            raise ConfigValidationError(
+                f"Line {lineno}: unexpected entry {code.strip()!r}"
+            )
         return {
             "kind": "rf_phc_param",
             "columns": list(RF_PHC_COLUMNS),
@@ -278,11 +321,22 @@ class ConfigService:
 
     def _parse_t0_fit_conf(self, raw_text: str) -> dict[str, Any]:
         values: dict[str, float] = {}
-        for line in raw_text.splitlines():
+        for lineno, line in enumerate(raw_text.splitlines(), start=1):
             code, _ = _split_comment(line)
             parts = code.split()
-            if len(parts) >= 2 and parts[0] in _T0_KEY_TYPES:
-                values[parts[0]] = float(_parse_number(parts[1], parts[0]))
+            if not parts:
+                continue
+            if len(parts) != 2 or parts[0] not in _T0_KEY_TYPES:
+                raise ConfigValidationError(
+                    f"Line {lineno}: unexpected entry {code.strip()!r}"
+                )
+            values[parts[0]] = float(_parse_number(parts[1], f"line {lineno} {parts[0]}"))
+
+        missing = [k for k in _T0_KEY_TYPES if k not in values]
+        if missing:
+            raise ConfigValidationError(
+                f"Missing required key(s) in t0_fit_conf.txt: {', '.join(missing)}"
+            )
 
         groups = []
         for group_name, entries in T0_GROUPS:
@@ -293,7 +347,7 @@ class ConfigService:
                         "key": key,
                         "type": dtype,
                         "description": desc,
-                        "value": values.get(key, 0.0),
+                        "value": values[key],
                     }
                 )
             groups.append({"name": group_name, "items": items})
@@ -345,9 +399,7 @@ class ConfigService:
                 raise ConfigValidationError("At least one filling mode row is required.")
             seen: set[str] = set()
             for row in modes:
-                mode = str(row.get("mode", "")).strip()
-                if not mode:
-                    raise ConfigValidationError("Mode name must not be empty.")
+                mode = _validate_mode_name(row.get("mode"))
                 if mode in seen:
                     raise ConfigValidationError(f"Duplicate mode: {mode}")
                 seen.add(mode)
@@ -370,9 +422,7 @@ class ConfigService:
                 raise ConfigValidationError("At least one RF PHC mode row is required.")
             seen = set()
             for row in rows:
-                mode = str(row.get("mode", "")).strip()
-                if not mode:
-                    raise ConfigValidationError("Mode name must not be empty.")
+                mode = _validate_mode_name(row.get("mode"))
                 if mode in seen:
                     raise ConfigValidationError(f"Duplicate mode: {mode}")
                 seen.add(mode)
@@ -406,6 +456,18 @@ class ConfigService:
                     raise ConfigValidationError(f"{pair_name}: lower must be < upper")
             if "tdc_nsigma" in vals and vals["tdc_nsigma"] <= 0:
                 raise ConfigValidationError("tdc_nsigma must be > 0")
+            tdc_keys = ("tdc_fit_lo_up", "tdc_fit_hi_up", "tdc_fit_lo_dn", "tdc_fit_hi_dn")
+            if all(k in vals for k in tdc_keys):
+                all_zero = all(vals[k] == 0.0 for k in tdc_keys)
+                both_valid = (
+                    vals["tdc_fit_lo_up"] < vals["tdc_fit_hi_up"]
+                    and vals["tdc_fit_lo_dn"] < vals["tdc_fit_hi_dn"]
+                )
+                if not (all_zero or both_valid):
+                    raise ConfigValidationError(
+                        "TDC fit range: set all 4 values to 0 (auto peak-find) "
+                        "or satisfy lo < hi on both Up and Down sides"
+                    )
             return
 
         if kind == "tof_mip_fit_range":
@@ -419,9 +481,9 @@ class ConfigService:
                     raise ConfigValidationError(f"row {idx}: seg {seg} must be in 0..47")
                 if ud not in (0, 1):
                     raise ConfigValidationError(f"row {idx}: ud {ud} must be 0 or 1")
-                if fit_min >= fit_max:
+                if fit_min <= 0 or fit_min >= fit_max:
                     raise ConfigValidationError(
-                        f"row {idx} (seg={seg}, ud={ud}): fit_min ({fit_min}) must be < fit_max ({fit_max})"
+                        f"row {idx} (seg={seg}, ud={ud}): require 0 < fit_min ({fit_min}) < fit_max ({fit_max})"
                     )
                 if (seg, ud) in seen_pairs:
                     raise ConfigValidationError(
@@ -508,9 +570,12 @@ class ConfigService:
                     in_mode_table = False
                     out.append(line)
                     continue
-                if len(parts) == 2:
+                if parts[0] in scalar_map:
+                    in_mode_table = False
+                elif len(parts) == 2:
                     continue
-                in_mode_table = False
+                else:
+                    in_mode_table = False
             if parts and parts[0] in scalar_map:
                 key = parts[0]
                 as_int = _RF_FIT_KEY_TYPES[key] == "int"
@@ -532,12 +597,27 @@ class ConfigService:
 
     def _serialize_rf_phc_param(self, structured: dict[str, Any], base_text: str) -> str:
         header_lines: list[str] = []
+        footer_lines: list[str] = []
+        state = "before"  # before | in_table | after
         for line in base_text.splitlines():
             code, _ = _split_comment(line)
             parts = code.split()
-            if parts and parts[0] == "mode":
-                break
-            header_lines.append(line)
+            if state == "before":
+                if parts and parts[0] == "mode":
+                    state = "in_table"
+                    continue
+                header_lines.append(line)
+            elif state == "in_table":
+                if not parts or (parts[0] == "root_file" and len(parts) == 2):
+                    state = "after"
+                    footer_lines.append(line)
+                elif len(parts) == len(RF_PHC_COLUMNS):
+                    continue
+                else:
+                    state = "after"
+                    footer_lines.append(line)
+            else:
+                footer_lines.append(line)
 
         widths = (6, 16, 7, 7, 8, 13, 7, 11, 8, 8)
         header_row = "".join(f"{col:<{w}}" for col, w in zip(RF_PHC_COLUMNS, widths)).rstrip()
@@ -549,7 +629,7 @@ class ConfigService:
                 cells.append(_format_num(val, as_int=col in _RF_PHC_INT_COLS))
             data_lines.append("".join(f"{c:<{w}}" for c, w in zip(cells, widths)).rstrip())
 
-        lines = header_lines + [header_row] + data_lines
+        lines = header_lines + [header_row] + data_lines + footer_lines
         return "\n".join(lines) + "\n"
 
     def _serialize_t0_fit_conf(self, structured: dict[str, Any], base_text: str) -> str:

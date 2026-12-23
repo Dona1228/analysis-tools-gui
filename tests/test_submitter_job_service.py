@@ -110,3 +110,28 @@ def test_stop_running_job_marks_stopped(tmp_path: Path) -> None:
     assert stopped is True
     done = _wait_until_finished(svc, job["job_id"])
     assert done["status"] == "STOPPED"
+
+
+def test_session_tracking_and_invalid_run_validation(tmp_path: Path) -> None:
+    import pytest
+
+    paths = RepoPaths.from_repo_root(tmp_path)
+    svc = SubmitterJobService(paths)
+
+    with pytest.raises(ValueError, match="Invalid run number"):
+        svc.launch(0, "Counter_hodo", cmd=[sys.executable, "-c", "pass"])
+
+    ok, _, job = svc.launch(
+        7000,
+        "Counter_hodo",
+        cmd=[
+            sys.executable,
+            "-c",
+            "import time; print('start session: job_7000_abcd1234_1', flush=True); time.sleep(0.15)",
+        ],
+    )
+    assert ok is True and job is not None
+    done = _wait_until_finished(svc, job["job_id"])
+    assert "job_7000_abcd1234_1" in done["sessions"]
+    assert "abcd1234" in done["batches"]
+    assert done["conf_phase"] is False

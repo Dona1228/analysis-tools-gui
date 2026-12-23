@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -167,6 +168,7 @@ class JobMonitorService:
                         "mtime": datetime.fromtimestamp(mtime).strftime(
                             "%Y-%m-%d %H:%M:%S"
                         ),
+                        "mtime_epoch": mtime,
                         "overall": "UNREADABLE",
                         "summary": str(exc),
                         "runs": [],
@@ -182,6 +184,7 @@ class JobMonitorService:
                         "mtime": datetime.fromtimestamp(mtime).strftime(
                             "%Y-%m-%d %H:%M:%S"
                         ),
+                        "mtime_epoch": mtime,
                         "overall": "INVALID",
                         "summary": "Expected JSON object",
                         "runs": [],
@@ -203,6 +206,7 @@ class JobMonitorService:
                     "mtime": datetime.fromtimestamp(mtime).strftime(
                         "%Y-%m-%d %H:%M:%S"
                     ),
+                    "mtime_epoch": mtime,
                     "overall": overall,
                     "summary": summary or "(empty)",
                     "runs": runs,
@@ -290,16 +294,30 @@ class JobMonitorService:
                 }
 
         gui_active = [j for j in (gui_submitter_jobs or []) if j.get("running")]
-        gui_by_run: dict[int, str] = {}
+        gui_by_session: dict[str, str] = {}
+        gui_by_batch: dict[str, str] = {}
+        unassigned_by_run: dict[int, list[str]] = {}
         for j in gui_active:
-            try:
-                run_no = int(j["run_number"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            gui_by_run.setdefault(run_no, str(j.get("job_id", "")))
+            jid = str(j.get("job_id", ""))
+            sessions = j.get("sessions") or []
+            batches = j.get("batches") or []
+            for s in sessions:
+                gui_by_session[str(s)] = jid
+            for b in batches:
+                gui_by_batch[str(b)] = jid
+            if not sessions and not batches:
+                try:
+                    run_no = int(j["run_number"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                unassigned_by_run.setdefault(run_no, []).append(jid)
+        gui_by_run: dict[int, str] = {
+            r: ids[0] for r, ids in unassigned_by_run.items() if len(ids) == 1
+        }
 
         active_jobs: list[dict[str, Any]] = []
         tmux_runs: set[int] = set()
+        matched_gui_ids: set[str] = set()
 
         for sess in tmux.get("sessions", []):
             sess_name = str(sess.get("name", ""))
@@ -310,6 +328,13 @@ class JobMonitorService:
             batch = match.group(2)
             idx = match.group(3)
             tmux_runs.add(run_no)
+            gui_job_id = (
+                gui_by_session.get(sess_name)
+                or gui_by_batch.get(batch)
+                or gui_by_run.get(run_no, "")
+            )
+            if gui_job_id:
+                matched_gui_ids.add(gui_job_id)
             stat_info = stat_by_key.get((batch, idx))
             if stat_info is not None:
                 entry = stat_info["entry"]
@@ -334,20 +359,21 @@ class JobMonitorService:
                     "updated_at": updated_at,
                     "summary": summary,
                     "session": sess_name,
-                    "gui_job_id": gui_by_run.get(run_no, ""),
+                    "gui_job_id": gui_job_id,
                 }
             )
 
         for j in gui_active:
+            jid = str(j.get("job_id", ""))
+            if jid in matched_gui_ids:
+                continue
             try:
                 run_no = int(j["run_number"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if run_no in tmux_runs:
-                continue
             active_jobs.append(
                 {
-                    "id": str(j.get("job_id", "")),
+                    "id": jid,
                     "source": "gui",
                     "run_number": run_no,
                     "name": str(j.get("key", "Submitter")),
@@ -356,35 +382,43 @@ class JobMonitorService:
                     "updated_at": f"{j.get('elapsed_sec', 0)}s",
                     "summary": str(j.get("last_line") or "Submitter 起動中..."),
                     "session": "-",
-                    "gui_job_id": str(j.get("job_id", "")),
+                    "gui_job_id": jid,
                 }
             )
-
-        for entry in stats.get("jobs", []):
-            name = str(entry.get("name", ""))
-            if _STAT_SUBMITTER_RE.match(name):
-                continue
-            overall = str(entry.get("overall", ""))
-            if overall in _ACTIVE_OVERALL_STATES:
-                active_jobs.append(
-                    {
-                        "id": name,
-                        "source": "runmanager",
-                        "run_number": None,
-                        "name": name,
-                        "status": overall,
-                        "started_at": str(entry.get("mtime", "")),
-                        "updated_at": str(entry.get("mtime", "")),
-                        "summary": str(entry.get("summary", "")),
-                        "session": "-",
-                        "gui_job_id": "",
-                    }
-                )
 
         if include_bjobs:
             lsf = self.list_lsf_jobs()
         else:
             lsf = {"available": False, "total": 0, "counts": {}, "jobs": [], "error": ""}
+
+        now_epoch = time.time()
+        max_stale_sec = 6 * 3600
+        for entry in stats.get("jobs", []):
+            name = str(entry.get("name", ""))
+            if _STAT_SUBMITTER_RE.match(name):
+                continue
+            overall = str(entry.get("overall", ""))
+            if overall not in _ACTIVE_OVERALL_STATES:
+                continue
+            mtime_epoch = float(entry.get("mtime_epoch", 0.0) or 0.0)
+            is_recent = (now_epoch - mtime_epoch) <= max_stale_sec
+            has_lsf = include_bjobs and lsf["total"] > 0
+            if not (is_recent or has_lsf):
+                continue
+            active_jobs.append(
+                {
+                    "id": name,
+                    "source": "runmanager",
+                    "run_number": None,
+                    "name": name,
+                    "status": overall,
+                    "started_at": str(entry.get("mtime", "")),
+                    "updated_at": str(entry.get("mtime", "")),
+                    "summary": str(entry.get("summary", "")),
+                    "session": "-",
+                    "gui_job_id": "",
+                }
+            )
 
         if not active_jobs and lsf["jobs"]:
             for job in lsf["jobs"][:30]:
@@ -406,6 +440,7 @@ class JobMonitorService:
         return {
             "active_jobs": active_jobs,
             "active_count": len(active_jobs),
+            "active_tmux_runs": sorted(tmux_runs),
             "lsf": lsf,
             "jobs": stats,
             "tmux": tmux,

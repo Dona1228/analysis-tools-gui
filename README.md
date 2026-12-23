@@ -38,19 +38,20 @@ cd ~/analysis-tools/gui
 
 モード切り替えのタブは置かず、入力した run 番号と `calib-run-map/{RF,TOF}.toml` の `filename_run` から実行すべき解析を自動判定します：
 
-1. **`RF.toml` の `filename_run` に含まれる** → **モード切り替えの時**（① → ② → ③ → ④ → ⑤）
-2. 上記以外で **`TOF.toml`（`HDPHC`）の `filename_run` に含まれる** → **100runに1回param**（③ → ④ → ⑤）
-3. 上記以外で **`TOF.toml`（`HDPRM`）の `filename_run` に含まれる** → **10runに1回param**（③）
-4. **いずれにも含まれない** → **無効な run 番号**として警告を表示（カバーする `filename_run` があれば候補ボタンを表示）
+1. **`RF.toml`（`FILLING` / `HDPRM`）の `filename_run` に含まれる** → **モード切り替えの時**（① → ② → ③ → ④ → ⑤）
+2. 上記以外で **`RF.toml`（`HDPHC`）の `filename_run` に含まれる** → **変則パターン（要確認）**（Step ① を除外し、警告アラートを表示して ②〜⑤ 等を表示）
+3. 上記以外で **`TOF.toml`（`HDPHC`）の `filename_run` に含まれる** → **100runに1回param**（③ → ④ → ⑤）
+4. 上記以外で **`TOF.toml`（`HDPRM`）の `filename_run` に含まれる** → **10runに1回param**（③）
+5. **いずれにも含まれない** → **無効な run 番号**として警告を表示（カバーする `filename_run` があれば候補ボタンを表示）
 
 上部バーの **`◀` / `▶`** ボタン（または入力欄での `↓` / `↑` キー）で、前後の有効な run 番号へ直接移動できます。
 
 各ステップで実行コマンドを記載したボタンを上から順に配置しています：
-1. **Submitter**: 実行コマンドを確認モーダルで表示してから起動（通常スクリプトとは分離してバックグラウンドで並行実行でき、同一 `(run, key)` の重複起動はガード）
-2. **スクリプト実行**: `rf_01`, `tof_01`, `tof_02`, `t0_01`, `tag_pl_01`, `tag_sf_01`, `rf_02`, `tof_03`, `tof_04`, `tof_05`
-3. **PDF 確認**: 右側の大型プレビュー領域に即表示（`PDF最大化` で全幅表示、PNG ズーム対応）
-4. **フィット範囲変更**: `RF/rf_fit_conf.txt`, `RF/RF_PHC_param.txt`, `T0/t0_fit_conf.txt`, `TOF/tof_mip_fit_range.txt`, `TOF/tof_stof_fit_range.txt`, `TOF/tof_cstof_fit_range.txt` を**左ペイン内**で Form/Raw 編集（右の PDF を拡大・閲覧しながら編集可能。保存前にバリデーションと `param-maker/config/backup/` バックアップ）
-5. **param_writer 実行**: 実行コマンドを確認モーダルで表示してから直接実行
+1. **Submitter**: 実行コマンドを確認モーダルで表示してから起動（通常スクリプトとは分離してバックグラウンドで並行実行。同一 `(run, key)` の重複起動はガードし、同一 run の `tmux` セッションが稼働中なら確認モーダルで警告、`param/` 初期化・`param_writer` との並行競合も防止）
+2. **スクリプト実行**: `rf_01`, `tof_01`, `tof_02`, `t0_01`, `tag_pl_01`, `tag_sf_01`, `rf_02`, `tof_03`, `tof_04`, `tof_05`（`output/{pdf,txt}/runNNNNN` が未作成の場合は共有 `output/` へ自動作成せず実行前に警告を表示）
+3. **PDF 確認**: 右側の大型プレビュー領域に即表示（`PDF最大化` で全幅表示、PNG ズーム対応。スクリプト完了時は新規・更新された PDF へ自動切替）
+4. **フィット範囲変更**: `RF/rf_fit_conf.txt`, `RF/RF_PHC_param.txt`, `T0/t0_fit_conf.txt`, `TOF/tof_mip_fit_range.txt`, `TOF/tof_stof_fit_range.txt`, `TOF/tof_cstof_fit_range.txt` を**左ペイン内**で Form/Raw 編集（右の PDF を拡大・閲覧しながら編集可能。`Form` ⇄ `Raw` 切替時に相互同期・検証、未保存時の離脱確認、保存前のバリデーションと `param-maker/config/backup/` バックアップに対応）
+5. **param_writer 実行**: 実行コマンドを確認モーダルで表示してから直接実行（表示中 run と異なる `filename_run` を書き換える場合は確認モーダルで警告を表示）
 
 ## ログ・ジョブ管理
 

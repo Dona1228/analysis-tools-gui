@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import shlex
+import signal
 import subprocess
 import threading
 import time
@@ -11,6 +13,16 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from app.paths import RepoPaths
+
+
+def _signal_process_group(proc: subprocess.Popen[str], sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
 
 
 class WebRunnerService:
@@ -22,6 +34,7 @@ class WebRunnerService:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._running = False
+        self._is_param_writer = False
         self._label = ""
         self._started_at = 0.0
         self._exit_code: int | None = None
@@ -55,11 +68,21 @@ class WebRunnerService:
             self._log_base += drop
         self._write_log_file(text)
 
-    def start(self, cmd: Sequence[str], label: str) -> tuple[bool, str]:
+    def is_param_writer_running(self) -> bool:
+        with self._lock:
+            return self._running and self._is_param_writer
+
+    def start(
+        self,
+        cmd: Sequence[str],
+        label: str,
+        is_param_writer: bool = False,
+    ) -> tuple[bool, str]:
         with self._lock:
             if self._running:
                 return False, f"Another command is already running: {self._label}"
             self._running = True
+            self._is_param_writer = bool(is_param_writer)
             self._label = label
             self._started_at = time.monotonic()
             self._exit_code = None
@@ -68,19 +91,25 @@ class WebRunnerService:
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self._append_locked(f"\n[{ts}] $ {shlex.join(cmd)}\n")
 
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
         try:
             proc = subprocess.Popen(
                 list(cmd),
                 cwd=str(self.paths.repo_root),
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
+                start_new_session=True,
+                env=env,
             )
         except OSError as exc:
             with self._lock:
                 self._append_locked(f"[ERROR] Failed to start: {exc}\n")
                 self._running = False
+                self._is_param_writer = False
                 self._exit_code = -1
                 self._elapsed_sec = time.monotonic() - self._started_at
                 self._finished_seq += 1
@@ -113,6 +142,7 @@ class WebRunnerService:
                 )
                 self._proc = None
                 self._running = False
+                self._is_param_writer = False
                 self._exit_code = exit_code
                 self._elapsed_sec = elapsed
                 self._finished_seq += 1
@@ -126,28 +156,23 @@ class WebRunnerService:
                 return False, "No running command"
             self._append_locked(f"[INFO] Sending terminate to: {label}\n")
 
-        try:
-            proc.terminate()
-        except OSError as exc:
-            return False, str(exc)
+        _signal_process_group(proc, signal.SIGTERM)
 
         def _watchdog() -> None:
             time.sleep(3.0)
             if proc.poll() is None:
                 with self._lock:
                     self._append_locked(f"[WARN] Force killing: {label}\n")
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                _signal_process_group(proc, signal.SIGKILL)
 
         threading.Thread(target=_watchdog, daemon=True).start()
         return True, f"Terminate sent to: {label}"
 
-    def clear(self) -> None:
+    def clear(self) -> int:
         with self._lock:
+            self._log_base += len(self._log_buf)
             self._log_buf = ""
-            self._log_base = 0
+            return self._log_base
 
     def status(self, since: int = 0) -> dict[str, Any]:
         with self._lock:

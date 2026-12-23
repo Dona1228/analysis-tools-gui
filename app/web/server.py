@@ -25,7 +25,8 @@ from app.workflow_registry import (
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-ALLOWED_LOOPBACK_HOSTS = {"127.0.0.1", "localhost"}
+ALLOWED_BIND_HOSTS = {"127.0.0.1", "localhost"}
+ALLOWED_CLIENT_HOSTS = {"127.0.0.1", "localhost", "::1"}
 SUBMITTER_KEY_SET = {opt.key for opt in COUNTER_SUBMITTER_OPTIONS}
 
 CONTENT_TYPES = {
@@ -45,7 +46,7 @@ CONTENT_TYPES = {
 def validate_loopback_host(host: str) -> str:
     """Reject any non-loopback address to comply with KEKCC security guidelines."""
     normalized = str(host).strip().lower()
-    if normalized not in ALLOWED_LOOPBACK_HOSTS:
+    if normalized not in ALLOWED_BIND_HOSTS:
         raise ValueError(
             f"Refusing to bind non-loopback host {host!r}. "
             "KEKCC rules require 127.0.0.1 (access via ssh -L or VS Code port forwarding)."
@@ -96,6 +97,7 @@ class WebAppContext:
             "gui_running": gui_summary["running"],
             "total": gui_summary["total"],
             "active_keys": gui_summary["active_keys"],
+            "active_tmux_runs": snapshot["active_tmux_runs"],
         }
 
 
@@ -115,7 +117,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _send_error_json(self, status: int, message: str) -> None:
         self._send_json(status, {"ok": False, "error": message})
@@ -134,13 +139,21 @@ class _Handler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return data
 
+    def _check_host(self) -> bool:
+        host_header = self.headers.get("Host")
+        if not host_header:
+            return True
+        parsed = urlparse(f"http://{host_header}")
+        host = (parsed.hostname or "").lower()
+        return host in ALLOWED_CLIENT_HOSTS
+
     def _check_origin(self) -> bool:
         origin = self.headers.get("Origin")
         if not origin:
             return True
         parsed = urlparse(origin)
         host = (parsed.hostname or "").lower()
-        return host in ALLOWED_LOOPBACK_HOSTS
+        return host in ALLOWED_CLIENT_HOSTS
 
     def _serve_file(self, path: Path, inline: bool = True) -> None:
         if not path.is_file():
@@ -158,9 +171,15 @@ class _Handler(BaseHTTPRequestHandler):
         if inline:
             self.send_header("Content-Disposition", f'inline; filename="{path.name}"')
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._check_host():
+            self._send_error_json(HTTPStatus.FORBIDDEN, "Invalid Host header")
+            return
         parsed = urlparse(self.path)
         route = parsed.path
         qs = parse_qs(parsed.query)
@@ -228,6 +247,7 @@ class _Handler(BaseHTTPRequestHandler):
                             "gui_running": gui_summary["running"],
                             "total": gui_summary["total"],
                             "active_keys": gui_summary["active_keys"],
+                            "active_tmux_runs": snapshot["active_tmux_runs"],
                         },
                     },
                 )
@@ -249,6 +269,7 @@ class _Handler(BaseHTTPRequestHandler):
                             "gui_running": gui_summary["running"],
                             "total": gui_summary["total"],
                             "active_keys": gui_summary["active_keys"],
+                            "active_tmux_runs": snapshot["active_tmux_runs"],
                         },
                     },
                 )
@@ -288,6 +309,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._check_host():
+            self._send_error_json(HTTPStatus.FORBIDDEN, "Invalid Host header")
+            return
         if not self._check_origin():
             self._send_error_json(HTTPStatus.FORBIDDEN, "Cross-origin POST rejected")
             return
@@ -326,9 +350,36 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if route == "/api/config/convert":
+                rel_path = str(body.get("rel_path", ""))
+                direction = str(body.get("direction", ""))
+                if direction == "to_raw":
+                    structured = body.get("structured")
+                    if not isinstance(structured, dict):
+                        raise ConfigValidationError("structured payload must be an object")
+                    base_raw = body.get("base_raw_text")
+                    raw_text = self.ctx.config_service.serialize_structured(
+                        rel_path,
+                        structured,
+                        base_raw_text=str(base_raw) if base_raw is not None else None,
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "raw_text": raw_text})
+                    return
+                if direction == "to_form":
+                    raw_text = str(body.get("raw_text", ""))
+                    structured = self.ctx.config_service.parse_raw(rel_path, raw_text)
+                    self.ctx.config_service.validate_structured(rel_path, structured)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "structured": structured, "raw_text": raw_text},
+                    )
+                    return
+                raise ValueError(f"Unsupported convert direction: {direction!r}")
+
             if route == "/api/workflow/run-script":
                 script_id = str(body.get("script_id", ""))
                 run_arg = int(body.get("run_arg", 0))
+                since = int(body.get("since", 0))
                 spec = WORKFLOW_SCRIPTS_BY_ID.get(script_id)
                 if spec is None:
                     raise ValueError(f"Unknown workflow script_id: {script_id}")
@@ -340,26 +391,56 @@ class _Handler(BaseHTTPRequestHandler):
                         HTTPStatus.NOT_FOUND, f"Script not found: {script_path}"
                     )
                     return
+                expected_dirs = self.ctx.calib_map.resolve_script_output_dirs(
+                    script_id, run_arg
+                )
+                missing_dirs = [d for d in expected_dirs if not d.is_dir()]
+                if missing_dirs:
+                    missing_str = ", ".join(str(d) for d in missing_dirs)
+                    self._send_error_json(
+                        HTTPStatus.BAD_REQUEST,
+                        f"出力先ディレクトリが存在しません: {missing_str}。"
+                        "先に Submitter を実行してください（GUI からは共有 output/ へ自動作成しません）。",
+                    )
+                    return
                 label = f"{spec.label} {run_arg}"
                 ok, msg = self.ctx.runner.start(
                     [sys.executable, str(script_path), str(run_arg)], label
                 )
                 self._send_json(
                     HTTPStatus.OK if ok else HTTPStatus.CONFLICT,
-                    {"ok": ok, "message": msg, "runner": self.ctx.runner.status(since=0)},
+                    {"ok": ok, "message": msg, "runner": self.ctx.runner.status(since=since)},
                 )
                 return
 
             if route == "/api/param-writer/run":
+                if self.ctx.submitter_jobs.is_in_conf_phase():
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "ok": False,
+                            "error": "別の Submitter が param/ 初期化（conf.sh）を実行中のため、数秒後に再試行してください。",
+                        },
+                    )
+                    return
                 run_no = int(body.get("run_number", 0))
                 param_type = str(body.get("param_type", ""))
                 detector = str(body.get("detector", ""))
-                cmd = self.ctx.param_writer.build_command(run_no, param_type, detector)
+                input_run_raw = body.get("input_run")
+                input_run_int = (
+                    int(input_run_raw)
+                    if input_run_raw is not None and str(input_run_raw) != ""
+                    else None
+                )
+                since = int(body.get("since", 0))
+                cmd = self.ctx.param_writer.build_command(
+                    run_no, param_type, detector, input_run=input_run_int
+                )
                 label = f"param_writer {run_no} {param_type} {detector}"
-                ok, msg = self.ctx.runner.start(cmd, label)
+                ok, msg = self.ctx.runner.start(cmd, label, is_param_writer=True)
                 self._send_json(
                     HTTPStatus.OK if ok else HTTPStatus.CONFLICT,
-                    {"ok": ok, "message": msg, "runner": self.ctx.runner.status(since=0)},
+                    {"ok": ok, "message": msg, "runner": self.ctx.runner.status(since=since)},
                 )
                 return
 
@@ -368,6 +449,19 @@ class _Handler(BaseHTTPRequestHandler):
                 key = str(body.get("key", ""))
                 if key not in SUBMITTER_KEY_SET:
                     raise ValueError(f"Unsupported Submitter key: {key}")
+                if (
+                    self.ctx.submitter_jobs.is_in_conf_phase()
+                    or self.ctx.runner.is_param_writer_running()
+                ):
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "ok": False,
+                            "error": "別の Submitter 初期化または param_writer が param/ を更新中のため、数秒後に再試行してください。",
+                            "submitter_summary": self.ctx.active_summary(),
+                        },
+                    )
+                    return
                 ok, msg, job = self.ctx.submitter_jobs.launch(run_no, key)
                 self._send_json(
                     HTTPStatus.OK if ok else HTTPStatus.CONFLICT,
@@ -403,8 +497,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return
 
             if route == "/api/runner/clear":
-                self.ctx.runner.clear()
-                self._send_json(HTTPStatus.OK, {"ok": True})
+                next_offset = self.ctx.runner.clear()
+                self._send_json(HTTPStatus.OK, {"ok": True, "next_offset": next_offset})
                 return
 
             self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {route}")
@@ -503,6 +597,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nShutting down Web UI...")
     finally:
+        server.ctx.runner.stop()
         server.ctx.submitter_jobs.stop_all()
         server.server_close()
     return 0

@@ -115,33 +115,82 @@ class CalibMapService:
         """Auto-detect Counter workflow mode from filename_run in RF.toml / TOF.toml.
 
         Priority:
-          1. RF.toml filename_run -> mode_switch (モード切り替えの時)
-          2. TOF.toml HDPHC filename_run -> every_100_runs (100runに1回param)
-          3. TOF.toml HDPRM filename_run -> every_10_runs (10runに1回param)
-          4. Otherwise -> invalid run number warning
+          1. RF.toml FILLING / HDPRM filename_run -> mode_switch (モード切り替えの時)
+          2. RF.toml HDPHC only filename_run -> rf_phc_update (RF PHC更新（要確認）)
+          3. TOF.toml HDPHC filename_run -> every_100_runs (100runに1回param)
+          4. TOF.toml HDPRM filename_run -> every_10_runs (10runに1回param)
+          5. Otherwise -> invalid run number warning
         """
         run_int = int(target_run)
         rf_map = self._crm.load_map("RF", map_dir=self.paths.map_dir)
         tof_map = self._crm.load_map("TOF", map_dir=self.paths.map_dir)
 
-        rf_filename_runs = {
+        rf_hdprm_runs = {
             entry.filename_run
-            for entries in rf_map.values()
-            for entry in entries
+            for table in ("FILLING", "HDPRM")
+            for entry in rf_map.get(table, [])
         }
+        rf_hdphc_runs = {entry.filename_run for entry in rf_map.get("HDPHC", [])}
         tof_hdphc_runs = {entry.filename_run for entry in tof_map.get("HDPHC", [])}
         tof_hdprm_runs = {entry.filename_run for entry in tof_map.get("HDPRM", [])}
 
-        all_valid_runs = sorted(rf_filename_runs | tof_hdphc_runs | tof_hdprm_runs)
+        all_valid_runs = sorted(
+            rf_hdprm_runs | rf_hdphc_runs | tof_hdphc_runs | tof_hdprm_runs
+        )
         prev_valid_run = max((r for r in all_valid_runs if r < run_int), default=None)
         next_valid_run = min((r for r in all_valid_runs if r > run_int), default=None)
 
-        if run_int in rf_filename_runs:
+        if run_int in rf_hdprm_runs:
             return {
                 "valid": True,
                 "mode": "mode_switch",
                 "mode_label": "モード切り替えの時",
-                "reason": f"run {run_int} は RF.toml の filename_run に一致",
+                "step_ids": ("step_1", "step_2", "step_3", "step_4", "step_5"),
+                "reason": f"run {run_int} は RF.toml (FILLING/HDPRM) の filename_run に一致",
+                "warnings": [],
+                "error": "",
+                "suggestions": [],
+                "prev_valid_run": prev_valid_run,
+                "next_valid_run": next_valid_run,
+            }
+        if run_int in rf_hdphc_runs:
+            rf_hdprm_entry = self.find_entry("RF", "HDPRM", run_int)
+            rf_hdprm_fn = (
+                f"run {rf_hdprm_entry['filename_run']}"
+                if rf_hdprm_entry["found"]
+                else "未登録"
+            )
+            if run_int in tof_hdphc_runs:
+                step_ids: tuple[str, ...] = ("step_2", "step_3", "step_4", "step_5")
+                warning = (
+                    f"run {run_int} は通常の手順表（モード切り替え / 100run / 10run）に当てはまらない変則パターンです。"
+                    f"RF のモード切り替えはありません（{rf_hdprm_fn} から継続）が、"
+                    "RF の PHC と TOF（100run）のパラメータが切り替わっています。"
+                    "① を除いた ②〜⑤ を表示しているため、解析内容に問題ないか確認してから実行してください。"
+                )
+            elif run_int in tof_hdprm_runs:
+                step_ids = ("step_2", "step_3")
+                warning = (
+                    f"run {run_int} は通常の手順表（モード切り替え / 100run / 10run）に当てはまらない変則パターンです。"
+                    f"RF のモード切り替えはありません（{rf_hdprm_fn} から継続）が、"
+                    "RF の PHC と TOF（10run）のパラメータが切り替わっています。"
+                    "① を除いた ②・③ を表示しているため、解析内容に問題ないか確認してから実行してください。"
+                )
+            else:
+                step_ids = ("step_2",)
+                warning = (
+                    f"run {run_int} は通常の手順表（モード切り替え / 100run / 10run）に当てはまらない変則パターンです。"
+                    f"RF のモード切り替えはありません（{rf_hdprm_fn} から継続）が、"
+                    "RF の PHC パラメータのみ切り替わっています。"
+                    "② のみ表示しているため、解析内容に問題ないか確認してから実行してください。"
+                )
+            return {
+                "valid": True,
+                "mode": "rf_phc_update",
+                "mode_label": "変則パターン（要確認）",
+                "step_ids": step_ids,
+                "reason": f"run {run_int} は RF.toml (HDPHC) の filename_run に一致（FILLING/HDPRM には未登録）",
+                "warnings": [warning],
                 "error": "",
                 "suggestions": [],
                 "prev_valid_run": prev_valid_run,
@@ -152,7 +201,9 @@ class CalibMapService:
                 "valid": True,
                 "mode": "every_100_runs",
                 "mode_label": "100runに1回param",
+                "step_ids": ("step_3", "step_4", "step_5"),
                 "reason": f"run {run_int} は TOF.toml (HDPHC) の filename_run に一致",
+                "warnings": [],
                 "error": "",
                 "suggestions": [],
                 "prev_valid_run": prev_valid_run,
@@ -163,7 +214,9 @@ class CalibMapService:
                 "valid": True,
                 "mode": "every_10_runs",
                 "mode_label": "10runに1回param",
+                "step_ids": ("step_3",),
                 "reason": f"run {run_int} は TOF.toml (HDPRM) の filename_run に一致",
+                "warnings": [],
                 "error": "",
                 "suggestions": [],
                 "prev_valid_run": prev_valid_run,
@@ -172,7 +225,12 @@ class CalibMapService:
 
         suggestions: list[dict[str, Any]] = []
         seen_runs: set[int] = set()
-        for det, param in (("RF", "HDPRM"), ("TOF", "HDPHC"), ("TOF", "HDPRM")):
+        for det, param in (
+            ("RF", "HDPRM"),
+            ("RF", "HDPHC"),
+            ("TOF", "HDPHC"),
+            ("TOF", "HDPRM"),
+        ):
             info = self.find_entry(det, param, run_int)
             if not info["found"]:
                 continue
@@ -180,8 +238,10 @@ class CalibMapService:
             if cand in seen_runs:
                 continue
             seen_runs.add(cand)
-            if cand in rf_filename_runs:
+            if cand in rf_hdprm_runs:
                 cand_label = f"{cand} (モード切り替えの時)"
+            elif cand in rf_hdphc_runs:
+                cand_label = f"{cand} (変則パターン（要確認）)"
             elif cand in tof_hdphc_runs:
                 cand_label = f"{cand} (100runに1回param)"
             else:
@@ -192,7 +252,9 @@ class CalibMapService:
             "valid": False,
             "mode": None,
             "mode_label": "無効な run 番号",
+            "step_ids": (),
             "reason": "",
+            "warnings": [],
             "error": (
                 f"run {run_int} は RF.toml / TOF.toml (HDPHC, HDPRM) の "
                 "filename_run に含まれていません。"
@@ -201,6 +263,66 @@ class CalibMapService:
             "prev_valid_run": prev_valid_run,
             "next_valid_run": next_valid_run,
         }
+
+    def resolve_script_output_dirs(self, script_id: str, run_arg: int) -> list[Path]:
+        """Return output directories expected to already exist before running script_id.
+
+        tag_pl_01 / tag_sf_01 call check_directory() themselves, so [] is returned for them.
+        """
+        if script_id in ("tag_pl_01", "tag_sf_01"):
+            return []
+
+        run_int = int(run_arg)
+        dirs: list[Path] = []
+        if script_id in ("tof_04", "tof_05"):
+            entry = self.find_entry("TOF", "HDPHC", run_int)
+            if entry["found"]:
+                fn_run = int(entry["filename_run"])
+                in_first = (
+                    int(entry["input_first"])
+                    if entry.get("input_first") is not None
+                    else fn_run
+                )
+                dirs = [
+                    self.paths.output_txt_dir / f"run{fn_run:05d}",
+                    self.paths.output_pdf_dir / f"run{in_first:05d}",
+                ]
+            else:
+                dirs = [
+                    self.paths.output_txt_dir / f"run{run_int:05d}",
+                    self.paths.output_pdf_dir / f"run{run_int:05d}",
+                ]
+        elif script_id == "tof_03":
+            pdf_run = run_int
+            entry = self.find_entry("TOF", "HDPRM", run_int)
+            if (
+                entry["found"]
+                and entry.get("input_first") is not None
+                and entry.get("input_last") is not None
+            ):
+                try:
+                    prod_runs = self._crm.return_production_run(
+                        int(entry["input_first"]), int(entry["input_last"])
+                    )
+                    if prod_runs:
+                        pdf_run = int(prod_runs[0])
+                except Exception:
+                    pass
+            dirs = [
+                self.paths.output_txt_dir / f"run{run_int:05d}",
+                self.paths.output_pdf_dir / f"run{pdf_run:05d}",
+            ]
+        else:
+            dirs = [
+                self.paths.output_txt_dir / f"run{run_int:05d}",
+                self.paths.output_pdf_dir / f"run{run_int:05d}",
+            ]
+
+        unique_dirs: list[Path] = []
+        for path in dirs:
+            if path not in unique_dirs:
+                unique_dirs.append(path)
+        return unique_dirs
 
     def evaluate_counter_workflow(
         self, target_run: int, mode: str | None = None
@@ -217,6 +339,7 @@ class CalibMapService:
                     "mode": None,
                     "mode_label": detection["mode_label"],
                     "reason": "",
+                    "warnings": [],
                     "error": detection["error"],
                     "suggestions": detection["suggestions"],
                     "prev_valid_run": detection["prev_valid_run"],
@@ -225,14 +348,16 @@ class CalibMapService:
                     "all_plots": [],
                 }
             mode_spec = WORKFLOW_MODES_BY_ID[detection["mode"]]
+            step_ids = detection.get("step_ids") or mode_spec.step_ids
         else:
             mode_spec = WORKFLOW_MODES_BY_ID.get(mode) or COUNTER_WORKFLOW_MODES[0]
+            step_ids = mode_spec.step_ids
 
         evaluated_steps: list[dict[str, Any]] = []
         all_plots: list[dict[str, Any]] = []
         seen_all_plots: set[str] = set()
 
-        for step_id in mode_spec.step_ids:
+        for step_id in step_ids:
             step_spec = COUNTER_WORKFLOW_STEPS[step_id]
             items_out: list[dict[str, Any]] = []
 
@@ -262,6 +387,20 @@ class CalibMapService:
                     first_in = int(entry["input_first"])
                     if first_in not in search_runs:
                         search_runs.append(first_in)
+                if (
+                    entry.get("input_first") is not None
+                    and entry.get("input_last") is not None
+                ):
+                    try:
+                        prod_runs = self._crm.return_production_run(
+                            int(entry["input_first"]), int(entry["input_last"])
+                        )[:2]
+                        for pr in prod_runs:
+                            pr_int = int(pr)
+                            if pr_int not in search_runs:
+                                search_runs.append(pr_int)
+                    except Exception:
+                        pass
 
                 plots: list[dict[str, Any]] = []
                 seen_item_plots: set[Path] = set()
@@ -294,14 +433,31 @@ class CalibMapService:
                         w_map_ok = bool(w_entry["found"])
                         if w_map_ok:
                             w_run = int(w_entry["filename_run"])
+                    w_input_run: int | None = None
+                    if (
+                        w.param_type == "USER"
+                        and w.detector == "RF"
+                        and w_map_ok
+                        and map_found
+                        and w_run != fn_run
+                    ):
+                        w_input_run = fn_run
+                        cmd_str = (
+                            f"./param_writer.sh {w_run} {w.param_type} "
+                            f"{w.detector} {fn_run}"
+                        )
+                    else:
+                        cmd_str = f"./param_writer.sh {w_run} {w.param_type} {w.detector}"
                     writers_out.append(
                         {
                             "param_type": w.param_type,
                             "detector": w.detector,
                             "label": w.label,
                             "run_number": w_run,
+                            "input_run": w_input_run,
                             "map_found": w_map_ok,
-                            "command": f"./param_writer.sh {w_run} {w.param_type} {w.detector}",
+                            "run_mismatch": bool(w_map_ok and w_run != run_int),
+                            "command": cmd_str,
                         }
                     )
 
@@ -313,6 +469,7 @@ class CalibMapService:
                         "map_found": map_found,
                         "map_error": entry["error"],
                         "filename_run": fn_run,
+                        "run_mismatch": bool(map_found and fn_run != run_int),
                         "scripts": scripts_out,
                         "plots": plots,
                         "config_rel_path": item_spec.config_rel_path,
@@ -338,6 +495,7 @@ class CalibMapService:
             "mode": mode_spec.mode_id,
             "mode_label": mode_spec.label,
             "reason": detection["reason"] if mode is None else "",
+            "warnings": list(detection.get("warnings", [])) if mode is None else [],
             "error": "",
             "suggestions": [],
             "prev_valid_run": detection["prev_valid_run"],

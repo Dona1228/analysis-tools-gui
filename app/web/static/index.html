@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Counter Calibration GUI</title>
-  <link rel="stylesheet" href="/static/styles.css?v=8">
+  <link rel="stylesheet" href="/static/styles.css?v=9">
 </head>
 <body>
   <div class="app-shell">
@@ -110,6 +110,7 @@
         <button id="submit-close-btn" class="btn btn-sm">閉じる</button>
       </div>
       <div class="small-bold">以下のコマンドを実行しますか？</div>
+      <div id="submit-warn" class="banner banner-warn hidden"></div>
       <input id="submit-cmd-input" type="text" readonly class="mono-input">
       <div class="submit-hint">Submitter はバックグラウンドで並行実行されます。進捗・ログは上部の「Jobs」から確認できます。</div>
       <div class="modal-footer">
@@ -130,6 +131,7 @@
         共有の <code>param/</code> ファイルを書き換え、<code>gitpush.py</code> でコミット・プッシュします。内容を確認してから実行してください。
       </div>
       <div class="small-bold">以下のコマンドを実行しますか？</div>
+      <div id="writer-mismatch-warn" class="banner banner-err hidden"></div>
       <input id="writer-cmd-input" type="text" readonly class="mono-input">
       <div class="modal-footer">
         <button id="writer-cancel-btn" class="btn">キャンセル</button>
@@ -201,6 +203,6 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

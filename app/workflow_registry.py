@@ -428,6 +428,11 @@ COUNTER_WORKFLOW_MODES: tuple[WorkflowModeSpec, ...] = (
         step_ids=("step_1", "step_2", "step_3", "step_4", "step_5"),
     ),
     WorkflowModeSpec(
+        mode_id="rf_phc_update",
+        label="変則パターン（要確認）",
+        step_ids=("step_2", "step_3", "step_4", "step_5"),
+    ),
+    WorkflowModeSpec(
         mode_id="every_10_runs",
         label="10runに1回param",
         step_ids=("step_3",),

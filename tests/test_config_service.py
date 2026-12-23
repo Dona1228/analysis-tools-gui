@@ -112,3 +112,68 @@ def test_t0_validation_rejects_inverted_pedestal_range(tmp_path: Path) -> None:
     data["structured"]["groups"][0]["items"][1]["value"] = 200
     with pytest.raises(ConfigValidationError, match="ADC pedestal Up"):
         svc.save_structured("T0/t0_fit_conf.txt", data["structured"])
+
+
+def test_config_rejects_non_finite_and_invalid_ranges(tmp_path: Path) -> None:
+    svc, _ = _make_temp_config_service(tmp_path)
+
+    # NaN rejected
+    rf = svc.load_config("RF/rf_fit_conf.txt")
+    rf["structured"]["scalars"][1]["value"] = "nan"
+    with pytest.raises(ConfigValidationError, match="non-finite"):
+        svc.validate_structured("RF/rf_fit_conf.txt", rf["structured"])
+
+    # Invalid mode name rejected
+    rf_bad_mode = svc.load_config("RF/rf_fit_conf.txt")
+    rf_bad_mode["structured"]["modes"][0]["mode"] = "bad mode"
+    with pytest.raises(ConfigValidationError, match="invalid mode name"):
+        svc.validate_structured("RF/rf_fit_conf.txt", rf_bad_mode["structured"])
+
+    # TOF MIP fit_min == 0 rejected
+    mip = svc.load_config("TOF/tof_mip_fit_range.txt")
+    mip["structured"]["rows"][0]["fit_min"] = 0.0
+    with pytest.raises(ConfigValidationError, match="0 < fit_min"):
+        svc.validate_structured("TOF/tof_mip_fit_range.txt", mip["structured"])
+
+    # T0 TDC range: partial setting rejected, negative lo < hi allowed
+    t0 = svc.load_config("T0/t0_fit_conf.txt")
+    tdc_items = {it["key"]: it for it in t0["structured"]["groups"][2]["items"]}
+    tdc_items["tdc_fit_lo_up"]["value"] = 100
+    with pytest.raises(ConfigValidationError, match="TDC fit range"):
+        svc.validate_structured("T0/t0_fit_conf.txt", t0["structured"])
+    tdc_items["tdc_fit_lo_up"]["value"] = -200
+    tdc_items["tdc_fit_hi_up"]["value"] = -100
+    tdc_items["tdc_fit_lo_dn"]["value"] = -250
+    tdc_items["tdc_fit_hi_dn"]["value"] = -150
+    svc.validate_structured("T0/t0_fit_conf.txt", t0["structured"])
+
+
+def test_rf_fit_no_blank_line_and_rf_phc_footer_preserved(tmp_path: Path) -> None:
+    svc, _ = _make_temp_config_service(tmp_path)
+    rf = svc.load_config("RF/rf_fit_conf.txt")
+    compact = (
+        "mode bunch_interval\n"
+        "A 23.6\n"
+        "peak_rank 2\n"
+        "bin_width_counts 10\n"
+        "edge_margin_frac 0.1\n"
+        "fit_half_win_frac 0.2\n"
+        "plot_half_win_frac 0.3\n"
+        "tdc_counts_per_ns 1000\n"
+    )
+    parsed = svc.parse_raw("RF/rf_fit_conf.txt", compact)
+    assert len(parsed["modes"]) == 1
+    assert parsed["scalars"][0]["value"] == 2
+    serialized = svc.serialize_structured("RF/rf_fit_conf.txt", parsed, base_raw_text=compact)
+    assert "peak_rank" in serialized
+
+    phc = svc.load_config("RF/RF_PHC_param.txt")
+    with_footer = phc["raw_text"].rstrip() + "\n\n# trailing note\nroot_file run07000_Hodoscope.root\n"
+    parsed_phc = svc.parse_raw("RF/RF_PHC_param.txt", with_footer)
+    ser_phc = svc.serialize_structured("RF/RF_PHC_param.txt", parsed_phc, base_raw_text=with_footer)
+    assert "root_file run07000_Hodoscope.root" in ser_phc
+    assert "# trailing note" in ser_phc
+
+    bad_phc = phc["raw_text"].rstrip() + "\nX 1 2 3\n"
+    with pytest.raises(ConfigValidationError, match="expected 10 columns"):
+        svc.parse_raw("RF/RF_PHC_param.txt", bad_phc)

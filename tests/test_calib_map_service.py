@@ -83,3 +83,17 @@ def test_evaluate_counter_workflow_with_temp_outputs(tmp_path: Path) -> None:
     step3 = wf7361["steps"][0]
     assert step3["submitter_command"] == "./Submitter.py 7361 TOF_hyps_2run"
     assert [p["name"] for p in step3["items"][0]["plots"]] == ["tof_fit_stof_run07361.pdf"]
+
+    # run 7784: RF.HDPHC only (RF.FILLING/HDPRM remain 7677) -> alert + steps ②〜⑤
+    wf7784 = svc.evaluate_counter_workflow(7784)
+    assert wf7784["valid"] is True
+    assert wf7784["mode"] == "rf_phc_update"
+    assert [s["order_label"] for s in wf7784["steps"]] == ["②", "③", "④", "⑤"]
+    assert wf7784["warnings"] and "7677" in wf7784["warnings"][0]
+
+    # resolve_script_output_dirs skips tag_* (calls check_directory itself)
+    assert svc.resolve_script_output_dirs("tag_pl_01", 7000) == []
+    rf_dirs = svc.resolve_script_output_dirs("rf_01", 7000)
+    assert len(rf_dirs) == 2
+    assert any(p.parts[-2:] == ("pdf", "run07000") for p in rf_dirs)
+    assert any(p.parts[-2:] == ("txt", "run07000") for p in rf_dirs)

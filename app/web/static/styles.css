@@ -100,6 +100,7 @@ html, body {
   color: #f8fafc;
 }
 .mode-badge.mode-switch { background: #1d4ed8; color: #ffffff; }
+.mode-badge.mode-rfphc { background: #b45309; color: #fffbeb; }
 .mode-badge.mode-100 { background: #0f766e; color: #ffffff; }
 .mode-badge.mode-10 { background: #4338ca; color: #ffffff; }
 .mode-badge.mode-invalid { background: #b91c1c; color: #ffffff; }
@@ -344,6 +345,17 @@ html, body {
 }
 
 .tag-err { background: var(--err-bg); color: var(--err-fg); }
+.tag-warn { background: #fef3c7; color: #92400e; }
+.workflow-alert {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid #f59e0b;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.45;
+  font-weight: 600;
+}
 
 .no-pdf {
   font-size: 10.5px;

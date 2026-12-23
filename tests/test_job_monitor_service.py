@@ -169,3 +169,68 @@ def test_list_active_jobs_lsf_fallback(tmp_path: Path, monkeypatch) -> None:
     assert snap["active_count"] == 1
     assert snap["active_jobs"][0]["source"] == "bjobs"
     assert snap["lsf"]["counts"] == {"RUN": 1}
+
+
+def test_list_active_jobs_matches_same_run_by_batch_and_skips_stale_stat(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os
+    import time
+
+    repo = tmp_path / "repo"
+    stat_dir = repo / "hyps-analyzer" / "runmanager" / "stat"
+    stat_dir.mkdir(parents=True)
+
+    stale = stat_dir / "manual_old.json"
+    stale.write_text(
+        json.dumps({"7000": {"stat": "BJOB-RUNNING", "prog": 1, "nseg": 5}}),
+        encoding="utf-8",
+    )
+    old_epoch = time.time() - (12 * 3600)
+    os.utime(stale, (old_epoch, old_epoch))
+
+    svc = JobMonitorService(RepoPaths.from_repo_root(repo))
+    monkeypatch.setattr(
+        svc,
+        "list_tmux_sessions",
+        lambda: {
+            "available": True,
+            "sessions": [
+                {"name": "job_7000_aaaa1111_1", "created": "2026-12-23 17:00:00", "attached": False, "windows": "1"},
+                {"name": "job_7000_bbbb2222_1", "created": "2026-12-23 17:01:00", "attached": False, "windows": "1"},
+            ],
+            "error": "",
+        },
+    )
+
+    gui_jobs = [
+        {
+            "job_id": "sub_1",
+            "run_number": 7000,
+            "key": "Counter_hodo",
+            "running": True,
+            "sessions": ["job_7000_aaaa1111_1"],
+            "batches": ["aaaa1111"],
+            "started_at": "2026-12-23 17:00:00",
+            "elapsed_sec": 10.0,
+            "last_line": "start session: job_7000_aaaa1111_1",
+        },
+        {
+            "job_id": "sub_2",
+            "run_number": 7000,
+            "key": "TOF_phc",
+            "running": True,
+            "sessions": ["job_7000_bbbb2222_1"],
+            "batches": ["bbbb2222"],
+            "started_at": "2026-12-23 17:01:00",
+            "elapsed_sec": 5.0,
+            "last_line": "start session: job_7000_bbbb2222_1",
+        },
+    ]
+
+    snap = svc.list_active_jobs(gui_submitter_jobs=gui_jobs, include_bjobs=False)
+    assert snap["active_count"] == 2
+    by_session = {r["session"]: r["gui_job_id"] for r in snap["active_jobs"]}
+    assert by_session["job_7000_aaaa1111_1"] == "sub_1"
+    assert by_session["job_7000_bbbb2222_1"] == "sub_2"
+    assert snap["active_tmux_runs"] == [7000]

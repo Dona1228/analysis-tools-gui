@@ -2,18 +2,32 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
 from app.paths import RepoPaths
+
+_START_SESSION_RE = re.compile(r"start session:\s*(job_(\d+)_([0-9a-fA-F]+)_(\d+))")
+
+
+def _signal_process_group(proc: subprocess.Popen[str], sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
 
 
 @dataclass
@@ -34,6 +48,9 @@ class _SubmitterJob:
     log_buf: str
     log_file: Path
     last_line: str
+    sessions: set[str] = field(default_factory=set)
+    batches: set[str] = field(default_factory=set)
+    conf_phase: bool = True
 
 
 class SubmitterJobService:
@@ -103,7 +120,16 @@ class SubmitterJobService:
             "elapsed_sec": round(elapsed, 1),
             "last_line": job.last_line,
             "log_file": str(job.log_file),
+            "sessions": sorted(job.sessions),
+            "batches": sorted(job.batches),
+            "conf_phase": job.conf_phase,
         }
+
+    def is_in_conf_phase(self) -> bool:
+        with self._lock:
+            return any(
+                j.status == "RUNNING" and j.conf_phase for j in self._jobs.values()
+            )
 
     def launch(
         self,
@@ -112,6 +138,8 @@ class SubmitterJobService:
         cmd: Sequence[str] | None = None,
     ) -> tuple[bool, str, dict[str, Any] | None]:
         run_no = int(run_number)
+        if not (1 <= run_no <= 99999):
+            raise ValueError(f"Invalid run number: {run_no} (expected 1..99999)")
         if cmd is None:
             script = self.paths.script_dir / "Submitter.py"
             if not script.is_file():
@@ -164,19 +192,25 @@ class SubmitterJobService:
             self._jobs[job_id] = job
             self._append_locked(job, f"[{started_at}] $ {command_str}\n")
 
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
         try:
             proc = subprocess.Popen(
                 cmd_list,
                 cwd=str(self.paths.repo_root),
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
+                start_new_session=True,
+                env=env,
             )
         except OSError as exc:
             with self._lock:
                 self._append_locked(job, f"[ERROR] Failed to start Submitter: {exc}\n")
                 job.status = "ERROR"
+                job.conf_phase = False
                 job.exit_code = -1
                 job.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 job.elapsed_sec = time.monotonic() - job.started_mono
@@ -199,6 +233,11 @@ class SubmitterJobService:
                 for line in proc.stdout:
                     with self._lock:
                         self._append_locked(job, line)
+                        match = _START_SESSION_RE.search(line)
+                        if match:
+                            job.sessions.add(match.group(1))
+                            job.batches.add(match.group(3))
+                            job.conf_phase = False
         except Exception as exc:
             with self._lock:
                 self._append_locked(job, f"[ERROR] Output reader error: {exc}\n")
@@ -219,6 +258,7 @@ class SubmitterJobService:
                     f"(status={status}, exit={exit_code}, {elapsed:.2f}s)\n",
                 )
                 job.proc = None
+                job.conf_phase = False
                 job.exit_code = exit_code
                 job.elapsed_sec = elapsed
                 job.finished_at = finished_at
@@ -239,10 +279,7 @@ class SubmitterJobService:
             )
             label = f"run {job.run_number} {job.key}"
 
-        try:
-            proc.terminate()
-        except OSError as exc:
-            return False, str(exc)
+        _signal_process_group(proc, signal.SIGTERM)
 
         def _watchdog() -> None:
             time.sleep(3.0)
@@ -252,10 +289,7 @@ class SubmitterJobService:
                         job,
                         f"[WARN] Force killing Submitter monitor: {label}\n",
                     )
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                _signal_process_group(proc, signal.SIGKILL)
 
         threading.Thread(target=_watchdog, daemon=True).start()
         return True, f"停止要求を送信しました: {label}"
@@ -266,6 +300,7 @@ class SubmitterJobService:
             for job in self._jobs.values():
                 if job.status == "RUNNING" and job.proc is not None:
                     job.stop_requested = True
+                    job.conf_phase = False
                     self._append_locked(
                         job,
                         "[INFO] Server shutting down; stopping Submitter monitor "
@@ -273,10 +308,7 @@ class SubmitterJobService:
                     )
                     procs.append(job.proc)
         for proc in procs:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            _signal_process_group(proc, signal.SIGTERM)
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:

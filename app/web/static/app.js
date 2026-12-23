@@ -24,6 +24,10 @@ const state = {
   configDirty: false,
   pendingSubmit: null,
   pendingWriter: null,
+  activeTmuxRuns: new Set(),
+  workflowReqSeq: 0,
+  preRunPlotMtimes: null,
+  lastRunItemId: "",
 };
 
 const RF_PHC_COLS = [
@@ -66,8 +70,18 @@ async function apiPost(url, payload = {}) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  const data = await resp.json();
-  if (!resp.ok && data.ok === undefined) throw new Error(data.error || `HTTP ${resp.status}`);
+  let data = {};
+  try {
+    data = await resp.json();
+  } catch (_e) {
+    data = {};
+  }
+  if (!resp.ok || data.ok === false) {
+    const err = new Error(data.error || data.message || `HTTP ${resp.status}`);
+    err.status = resp.status;
+    err.payload = data;
+    throw err;
+  }
   return data;
 }
 
@@ -93,11 +107,13 @@ async function copyText(text) {
 // ------------------------------------------------------------------
 // Workflow Loading & Rendering
 // ------------------------------------------------------------------
-async function loadWorkflow(autoSelectPlot = true) {
+async function loadWorkflow(autoSelectPlot = true, opts = {}) {
+  const reqSeq = ++state.workflowReqSeq;
   try {
     const wf = await apiGet(
       `/api/workflow?run=${encodeURIComponent(state.targetRun)}&since=${encodeURIComponent(state.runnerOffset)}`
     );
+    if (reqSeq !== state.workflowReqSeq) return;
     state.workflow = wf;
     state.targetRun = wf.target_run;
     state.prevValidRun = wf.prev_valid_run !== undefined ? wf.prev_valid_run : null;
@@ -107,9 +123,31 @@ async function loadWorkflow(autoSelectPlot = true) {
     updateModeBadge(wf);
     syncSubmitterSummary(wf.submitter_summary);
     renderWorkflowSteps();
+
+    if (opts.preferUpdatedPlot && state.preRunPlotMtimes) {
+      const updated = (wf.all_plots || []).filter((p) => {
+        const prevMtime = state.preRunPlotMtimes.get(p.path);
+        return prevMtime === undefined || prevMtime !== (p.mtime || "");
+      });
+      state.preRunPlotMtimes = null;
+      if (updated.length > 0) {
+        state.currentPlotPath = updated[0].path;
+      } else if (state.lastRunItemId) {
+        for (const step of wf.steps || []) {
+          const item = (step.items || []).find((it) => it.item_id === state.lastRunItemId);
+          if (item && item.plots && item.plots.length > 0) {
+            state.currentPlotPath = item.plots[0].path;
+            break;
+          }
+        }
+      }
+      state.lastRunItemId = "";
+    }
+
     renderPlotSelect(autoSelectPlot);
     syncRunner(wf.runner);
   } catch (err) {
+    if (reqSeq !== state.workflowReqSeq) return;
     setStatus(`Error: ${err.message}`);
   }
 }
@@ -135,6 +173,8 @@ function updateModeBadge(wf) {
     badge.className = "mode-badge mode-invalid";
   } else if (wf.mode === "mode_switch") {
     badge.className = "mode-badge mode-switch";
+  } else if (wf.mode === "rf_phc_update") {
+    badge.className = "mode-badge mode-rfphc";
   } else if (wf.mode === "every_100_runs") {
     badge.className = "mode-badge mode-100";
   } else {
@@ -172,6 +212,10 @@ function renderWorkflowSteps() {
     }
     container.appendChild(box);
     return;
+  }
+
+  for (const warn of wf.warnings || []) {
+    container.appendChild(el("div", { className: "workflow-alert" }, `⚠ ${warn}`));
   }
 
   for (const step of wf.steps || []) {
@@ -216,7 +260,13 @@ function renderWorkflowSteps() {
         if (!item.map_found) {
           head.appendChild(el("span", { className: "tag tag-err", title: item.map_error }, "MAP未登録"));
         } else if (item.filename_run !== state.targetRun) {
-          head.appendChild(el("span", { className: "tag", title: `${item.map_key} filename_run` }, `run ${item.filename_run}`));
+          head.appendChild(
+            el(
+              "span",
+              { className: item.run_mismatch ? "tag tag-warn" : "tag", title: `${item.map_key} filename_run` },
+              item.run_mismatch ? `⚠ run ${item.filename_run} の param` : `run ${item.filename_run}`
+            )
+          );
         }
         row.appendChild(head);
       }
@@ -230,7 +280,7 @@ function renderWorkflowSteps() {
             className: "btn btn-script cmd-btn run-btn",
             disabled: state.isRunning ? "disabled" : null,
             title: `python3 ${sc.script_rel} ${sc.run_arg}`,
-            onClick: () => runWorkflowScript(sc.script_id, sc.run_arg),
+            onClick: () => runWorkflowScript(sc.script_id, sc.run_arg, item.item_id),
           }, cmdLabel)
         );
       }
@@ -269,14 +319,17 @@ function renderWorkflowSteps() {
       // 4. param_writer command button(s), stacked vertically
       const writerStack = el("div", { className: "cmd-stack" });
       for (const w of item.writers || []) {
+        const label = w.run_mismatch ? `⚠ ${w.command}` : w.command;
         writerStack.appendChild(
           el("button", {
             className: "btn btn-writer cmd-btn run-btn",
             "data-locked": !w.map_found ? "1" : "0",
             disabled: state.isRunning || !w.map_found ? "disabled" : null,
-            title: w.command,
-            onClick: () => openWriterModal(w.run_number, w.param_type, w.detector),
-          }, w.command)
+            title: w.run_mismatch
+              ? `注意: 入力 run ${state.targetRun} と異なる run ${w.run_number} の param を書き換えます`
+              : w.command,
+            onClick: () => openWriterModal(w),
+          }, label)
         );
       }
       row.appendChild(el("span", { className: "step-section-label" }, "4. param_writer"));
@@ -363,16 +416,24 @@ function applyImageZoom() {
 // ------------------------------------------------------------------
 // Runner & On-Demand Log Modal
 // ------------------------------------------------------------------
-async function runWorkflowScript(scriptId, runArg) {
+async function runWorkflowScript(scriptId, runArg, itemId = "") {
   try {
+    state.preRunPlotMtimes = new Map(
+      ((state.workflow && state.workflow.all_plots) || []).map((p) => [p.path, p.mtime || ""])
+    );
+    state.lastRunItemId = itemId || "";
     const res = await apiPost("/api/workflow/run-script", {
       script_id: scriptId,
       run_arg: Number(runArg),
+      since: state.runnerOffset,
     });
     setStatus(res.message || "実行中...");
     if (res.runner) syncRunner(res.runner);
     startPolling();
   } catch (err) {
+    state.preRunPlotMtimes = null;
+    state.lastRunItemId = "";
+    if (err.payload && err.payload.runner) syncRunner(err.payload.runner);
     setStatus(`実行失敗: ${err.message}`);
   }
 }
@@ -407,17 +468,20 @@ function syncRunner(info) {
   if (info.log_file) {
     $("log-file-path").textContent = info.log_file;
   }
-  if (info.truncated) {
-    const out = $("log-output");
-    out.textContent = info.log_chunk || "";
-    out.scrollTop = out.scrollHeight;
-  } else if (info.log_chunk) {
-    const out = $("log-output");
-    out.textContent += info.log_chunk;
-    out.scrollTop = out.scrollHeight;
-  }
-  if (typeof info.next_offset === "number") {
-    state.runnerOffset = info.next_offset;
+  const offset = typeof info.next_offset === "number" ? info.next_offset : null;
+  if (offset === null || offset >= state.runnerOffset) {
+    if (info.truncated) {
+      const out = $("log-output");
+      out.textContent = info.log_chunk || "";
+      out.scrollTop = out.scrollHeight;
+    } else if (info.log_chunk) {
+      const out = $("log-output");
+      out.textContent += info.log_chunk;
+      out.scrollTop = out.scrollHeight;
+    }
+    if (offset !== null) {
+      state.runnerOffset = offset;
+    }
   }
 
   if (running) {
@@ -425,7 +489,7 @@ function syncRunner(info) {
   } else if (info.finished_seq > state.runnerFinishedSeq) {
     state.runnerFinishedSeq = info.finished_seq;
     setStatus(`完了 (exit=${info.exit_code}, ${info.elapsed_sec}s)`);
-    loadWorkflow(true);
+    loadWorkflow(true, { preferUpdatedPlot: true });
   }
 }
 
@@ -461,6 +525,7 @@ function syncSubmitterSummary(summary) {
   const count = Number(summary.running || 0);
   state.submitterRunningCount = count;
   state.activeSubmitterKeys = new Set(summary.active_keys || []);
+  state.activeTmuxRuns = new Set((summary.active_tmux_runs || []).map((n) => Number(n)));
 
   const jobsBtn = $("jobs-btn");
   if (count > 0) {
@@ -627,13 +692,46 @@ function setConfigDirty(dirty) {
   $("cfg-dirty-badge").classList.toggle("hidden", !state.configDirty);
 }
 
-function setConfigMode(mode) {
+function applyConfigModeUI(mode) {
   state.configMode = mode;
   const isForm = mode === "form";
   $("cfg-mode-form").classList.toggle("active-tab", isForm);
   $("cfg-mode-raw").classList.toggle("active-tab", !isForm);
   $("cfg-form-area").classList.toggle("hidden", !isForm);
   $("cfg-raw-area").classList.toggle("hidden", isForm);
+}
+
+async function setConfigMode(mode) {
+  if (mode === state.configMode) return;
+  if (!state.activeConfig) {
+    applyConfigModeUI(mode);
+    return;
+  }
+  const relPath = state.activeConfig.rel_path;
+  try {
+    if (mode === "raw") {
+      const res = await apiPost("/api/config/convert", {
+        rel_path: relPath,
+        direction: "to_raw",
+        structured: state.activeConfig.structured,
+        base_raw_text: state.activeConfig.raw_text,
+      });
+      $("cfg-raw-area").value = res.raw_text || "";
+    } else {
+      const res = await apiPost("/api/config/convert", {
+        rel_path: relPath,
+        direction: "to_form",
+        raw_text: $("cfg-raw-area").value,
+      });
+      state.activeConfig.structured = res.structured;
+      state.activeConfig.raw_text = res.raw_text;
+      renderConfigForm(res.structured);
+    }
+    $("cfg-feedback").classList.add("hidden");
+    applyConfigModeUI(mode);
+  } catch (err) {
+    showConfigFeedback(`タブ切替エラー: ${err.message}`, false);
+  }
 }
 
 function showConfigFeedback(msg, ok) {
@@ -643,9 +741,19 @@ function showConfigFeedback(msg, ok) {
   box.classList.remove("hidden");
 }
 
-function closeConfigPanel() {
+function confirmDiscardConfig() {
+  if (state.configDirty && !$("config-panel").classList.contains("hidden")) {
+    return window.confirm("未保存の変更があります。破棄しますか？");
+  }
+  return true;
+}
+
+function closeConfigPanel(force = false) {
+  if (!force && !confirmDiscardConfig()) return false;
   $("config-panel").classList.add("hidden");
   $("workflow-list").classList.remove("hidden");
+  setConfigDirty(false);
+  return true;
 }
 
 async function openConfigModal(relPath, fromTemplate = false) {
@@ -664,7 +772,7 @@ async function openConfigModal(relPath, fromTemplate = false) {
     renderConfigForm(data.structured);
     setConfigDirty(fromTemplate);
     $("cfg-feedback").classList.add("hidden");
-    setConfigMode("form");
+    applyConfigModeUI("form");
     if (state.pdfExpanded) {
       state.pdfExpanded = false;
       $("main-grid").classList.remove("pdf-expanded");
@@ -826,17 +934,41 @@ async function saveConfig() {
 // Submitter Confirm Modal
 // ------------------------------------------------------------------
 function openSubmitterModal(runNo, key) {
-  state.pendingSubmit = { run_number: Number(runNo), key };
-  $("submit-cmd-input").value = `python3 script/Submitter.py ${Number(runNo)} ${key}`;
+  const numRun = Number(runNo);
+  state.pendingSubmit = { run_number: numRun, key };
+  $("submit-cmd-input").value = `python3 script/Submitter.py ${numRun} ${key}`;
+  const warnBox = $("submit-warn");
+  if (state.activeTmuxRuns.has(numRun)) {
+    warnBox.textContent = `注意: run ${numRun} の tmux セッションが既に稼働中です。二重投入にならないか Jobs 画面で確認してください。`;
+    warnBox.classList.remove("hidden");
+  } else {
+    warnBox.classList.add("hidden");
+  }
   $("submit-dialog").showModal();
 }
 
 // ------------------------------------------------------------------
 // param_writer Confirm Modal
 // ------------------------------------------------------------------
-function openWriterModal(runNo, paramType, detector) {
-  state.pendingWriter = { run_number: Number(runNo), param_type: paramType, detector };
-  $("writer-cmd-input").value = `python3 script/param_writer.py ${Number(runNo)} ${paramType} ${detector}`;
+function openWriterModal(w) {
+  const runNo = Number(w.run_number);
+  const inputRun = (w.input_run !== null && w.input_run !== undefined) ? Number(w.input_run) : null;
+  state.pendingWriter = {
+    run_number: runNo,
+    param_type: w.param_type,
+    detector: w.detector,
+    input_run: inputRun,
+  };
+  const baseCmd = `python3 script/param_writer.py ${runNo} ${w.param_type} ${w.detector}`;
+  $("writer-cmd-input").value = inputRun !== null ? `${baseCmd} ${inputRun}` : baseCmd;
+  const mismatchBox = $("writer-mismatch-warn");
+  if (w.run_mismatch) {
+    mismatchBox.textContent =
+      `注意: 表示中の run ${state.targetRun} ではなく、過去の run ${runNo} の共有 param/ ファイルを書き換えます。意図した操作か確認してください。`;
+    mismatchBox.classList.remove("hidden");
+  } else {
+    mismatchBox.classList.add("hidden");
+  }
   $("writer-dialog").showModal();
 }
 
@@ -879,15 +1011,27 @@ async function loadJobsModal() {
 // Wiring
 // ------------------------------------------------------------------
 function wireEvents() {
+  window.addEventListener("beforeunload", (e) => {
+    if (state.configDirty && !$("config-panel").classList.contains("hidden")) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+
   const goToRun = (runNo) => {
-    const parsed = parseInt(String(runNo).trim(), 10);
-    if (Number.isNaN(parsed) || parsed < 0) {
-      setStatus("有効な整数で run 番号を入力してください");
+    const raw = String(runNo).trim();
+    if (!/^\d{1,5}$/.test(raw)) {
+      setStatus("有効な整数（1〜99999）で run 番号を入力してください");
       return;
     }
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 99999) {
+      setStatus("有効な整数（1〜99999）で run 番号を入力してください");
+      return;
+    }
+    if (!closeConfigPanel()) return;
     state.targetRun = parsed;
     state.currentPlotPath = "";
-    closeConfigPanel();
     loadWorkflow(true);
   };
   const applyRun = () => goToRun($("run-input").value);
@@ -944,9 +1088,15 @@ function wireEvents() {
   $("log-close-btn").addEventListener("click", () => $("log-dialog").close());
   $("log-copy-btn").addEventListener("click", () => copyText($("log-output").textContent));
   $("log-clear-btn").addEventListener("click", async () => {
-    $("log-output").textContent = "";
-    state.runnerOffset = 0;
-    await apiPost("/api/runner/clear");
+    try {
+      const res = await apiPost("/api/runner/clear");
+      $("log-output").textContent = "";
+      if (typeof res.next_offset === "number") {
+        state.runnerOffset = res.next_offset;
+      }
+    } catch (err) {
+      setStatus(`ログクリア失敗: ${err.message}`);
+    }
   });
 
   // Jobs Modal
@@ -971,13 +1121,21 @@ function wireEvents() {
   });
 
   // Config Panel (in left pane)
-  $("cfg-close-btn").addEventListener("click", closeConfigPanel);
+  $("cfg-close-btn").addEventListener("click", () => closeConfigPanel());
   $("cfg-mode-form").addEventListener("click", () => setConfigMode("form"));
   $("cfg-mode-raw").addEventListener("click", () => setConfigMode("raw"));
   $("cfg-raw-area").addEventListener("input", () => setConfigDirty(true));
   $("cfg-save-btn").addEventListener("click", saveConfig);
-  $("cfg-reload-btn").addEventListener("click", () => state.activeConfig && openConfigModal(state.activeConfig.rel_path, false));
-  $("cfg-reset-btn").addEventListener("click", () => state.activeConfig && openConfigModal(state.activeConfig.rel_path, true));
+  $("cfg-reload-btn").addEventListener("click", () => {
+    if (state.activeConfig && confirmDiscardConfig()) {
+      openConfigModal(state.activeConfig.rel_path, false);
+    }
+  });
+  $("cfg-reset-btn").addEventListener("click", () => {
+    if (state.activeConfig && confirmDiscardConfig()) {
+      openConfigModal(state.activeConfig.rel_path, true);
+    }
+  });
 
   // Submitter Modal
   $("submit-close-btn").addEventListener("click", () => $("submit-dialog").close());
@@ -998,6 +1156,9 @@ function wireEvents() {
         await loadJobsModal();
       }
     } catch (err) {
+      if (err.payload && err.payload.submitter_summary) {
+        syncSubmitterSummary(err.payload.submitter_summary);
+      }
       setStatus(`Submitter 起動失敗: ${err.message}`);
     }
   });
@@ -1009,11 +1170,15 @@ function wireEvents() {
     $("writer-dialog").close();
     if (!state.pendingWriter) return;
     try {
-      const res = await apiPost("/api/param-writer/run", state.pendingWriter);
+      const res = await apiPost("/api/param-writer/run", {
+        ...state.pendingWriter,
+        since: state.runnerOffset,
+      });
       setStatus(res.message || "param_writer を実行中...");
       if (res.runner) syncRunner(res.runner);
       startPolling();
     } catch (err) {
+      if (err.payload && err.payload.runner) syncRunner(err.payload.runner);
       setStatus(`param_writer 起動失敗: ${err.message}`);
     }
   });
