@@ -37,6 +37,7 @@
    - Submitter 起動は `COUNTER_SUBMITTER_OPTIONS` に定義されたキーのみ。
    - `param_writer` 実行は `COUNTER_WRITER_ALLOWLIST` に定義された `(param_type, detector)` のみ。
 6. **`/tmp` 非使用**: 実行ログ（`gui/.cache/logs/`）と `TMPDIR`（`gui/.cache/tmp/`）はすべて `gui/.cache/` 配下に置く（`.gitignore` 済み）。
+7. **アクセスサーバーでのポート転送禁止**: KEKCC 規約によりアクセスサーバー（`sshcc*.kek.jp` 等）ではポートフォワーディングが許可されていない。アクセスサーバー上での起動やアクセスサーバー経由のポート転送は行わず、規約で許可された接続先（ワークサーバーへの直接接続等）でのみ利用する。
 
 ---
 
@@ -67,7 +68,7 @@ flowchart LR
 ### モジュール一覧
 | パス | 責務 |
 |---|---|
-| `launch.sh` | `(base)` Python 3 で Web UI（`127.0.0.1:8765`）を起動。`TMPDIR` を `gui/.cache/tmp` に設定 |
+| `launch.sh` | Python 3（`GUI_PYTHON` / `python3`）で Web UI（`127.0.0.1:${GUI_PORT:-8765}`）を起動。`TMPDIR` を `gui/.cache/tmp` に設定 |
 | `app/paths.py` | リポジトリ内パスの一元管理（`RepoPaths`）と `script/` import 補助 |
 | `app/workflow_registry.py` | Counter 系 `ver 2.0` 手順（モード・ステップ①〜⑤・スクリプト・PDF パターン・Config・writer）の宣言的定義 |
 | `app/services/calib_map_service.py` | `calib_run_map.py` ラッパー、モード自動判定、前後有効 run 算出、ステップ評価・PDF 探索 |
@@ -119,7 +120,7 @@ flowchart LR
 | `GET` | `/api/config?rel_path=<path>` | 設定ファイル（なければ template）の読み込み | 許可された 6 種のみ |
 | `GET` | `/api/config/template?rel_path=<path>` | テンプレート読み込み | リセット用 |
 | `GET` | `/api/jobs` | `実行中のジョブ`（`tmux` / `runmanager/stat` / `bjobs` 集約）・LSF サマリ・`runmanager/stat/*.json`・`tmux` セッション一覧 | オンデマンド取得（表示中は 5 秒ポーリング） |
-| `GET` | `/api/submitter/jobs` | 実行中ジョブ一覧・GUI Submitter 一覧・サマリ | `bjobs` 非呼び出し（軽量ポーリング用） |
+| `GET` | `/api/submitter/jobs` | 実行中ジョブ一覧・GUI Submitter 一覧・サマリ | `bjobs` 非呼び出し（実行中ジョブがある間は 5 秒間隔で軽量ポーリング） |
 | `GET` | `/api/submitter/log?job_id=<id>` | 指定 Submitter ジョブのメタデータとログ全文 | 未知 ID は 404 |
 | `GET` | `/api/runner/status?since=<offset>` | 実行状態と増分ログチャンク | 実行中のみ 500ms ポーリング |
 | `GET` | `/api/artifact?path=<abs>` | PDF / PNG / TXT をインライン配信 | `output/pdf`, `output/txt` 内限定 |
@@ -135,7 +136,7 @@ flowchart LR
 
 ## 6. UI / UX 設計
 
-- **スリム 1 行ヘッダー（44px）**: `Run:`（`◀` / テキスト入力 / `▶` / `適用`）、自動判定モードバッジ、`更新`、`Jobs`（Submitter 実行中は件数バッジ表示）、`Log`（実行状態バッジ付き）、実行中のみ `停止`。
+- **スリム 1 行ヘッダー（44px）**: `Run:`（`◀` / テキスト入力 / `▶` / `適用`）、自動判定モードバッジ、`更新`、`Jobs`（実行中ジョブがある場合は件数バッジ表示。GUI 再起動後も `tmux` 等から継続検出）、`Log`（実行状態バッジ付き）、実行中のみ `停止`。
 - **2 カラム構成（左 430px / 右 残り全幅）**:
   - 左ペイン（通常時）: ステップカード（`.step-card` は `flex: 0 0 auto; overflow: visible;` で下部切れを防止）。各ステップ内に `1. Submitter` → `2. スクリプト実行` → `3. PDF確認 / フィット範囲` → `4. param_writer` を縦配置し、実行コマンドをそのままボタン表記にする。
   - 左ペイン（編集時）: `フィット範囲` クリックで手順リストと入れ替わり、**右側の PDF を拡大・スクロールしたまま編集可能**。`← 戻る` または Run 変更で手順リストに復帰。

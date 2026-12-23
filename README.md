@@ -6,6 +6,8 @@ Counter 系（**RF / T0 / TOF / TAG**）キャリブレーション手順（`ver
 
 ## セットアップ
 
+前提: `~/analysis-tools` の `./install.sh` が完了しており、Python 3.10 以上が利用できること（追加パッケージ不要・標準ライブラリのみで動作）。
+
 親リポジトリ `analysis-tools` の `.gitignore` で `/gui` が除外されているため、独立したリポジトリとしてそのまま `~/analysis-tools/gui` に配置できます：
 
 ```bash
@@ -24,10 +26,11 @@ cd ~/analysis-tools/gui
 ```
 
 - **VS Code Remote-SSH**: 自動転送されるポート `8765` を開き、ブラウザで `http://127.0.0.1:8765/`
-- **通常の SSH ターミナル**: 手元 PC で `~/.ssh/config` のエイリアス（例: `kekcc_work`）を使って転送してから `http://127.0.0.1:8765/`
+- **通常の SSH ターミナル**: 手元 PC から許可されたワークサーバーへ転送してから `http://127.0.0.1:8765/`
   ```bash
-  ssh -N -L 8765:127.0.0.1:8765 <ssh-host-alias>
+  ssh -N -L 8765:127.0.0.1:8765 <work-server-host>
   ```
+- **ポート変更**: ポート `8765` が使用中の場合は `GUI_PORT=8766 ./launch.sh` で起動できます。
 
 > サーバーは `127.0.0.1` のみにバインドし、フォアグラウンド実行のみで Ctrl-C で終了します。
 
@@ -49,12 +52,21 @@ cd ~/analysis-tools/gui
 4. **フィット範囲変更**: `RF/rf_fit_conf.txt`, `RF/RF_PHC_param.txt`, `T0/t0_fit_conf.txt`, `TOF/tof_mip_fit_range.txt`, `TOF/tof_stof_fit_range.txt`, `TOF/tof_cstof_fit_range.txt` を**左ペイン内**で Form/Raw 編集（右の PDF を拡大・閲覧しながら編集可能。保存前にバリデーションと `param-maker/config/backup/` バックアップ）
 5. **param_writer 実行**: 実行コマンドを確認モーダルで表示してから直接実行
 
-## ログ
+## ログ・ジョブ管理
 
 - Console Log は普段非表示で、上部 **`Log`** ボタンをクリックすると開きます。
 - 実行ログは自動で `gui/.cache/logs/gui_YYYYmmdd.log` に保存されます。
 - **`Jobs`** ボタンから**実行中のジョブ**（`tmux` Submitter セッション・`runmanager/stat/*.json`・`bjobs` LSF 状態を集約。GUI を一度終了して再起動した後も継続して表示）および各履歴を確認できます。GUI 起動中の Submitter は個別ログ表示・監視停止もでき、実行中ジョブがある場合は `Jobs (N 実行中)` と表示されます。
 - Submitter の個別ログは `gui/.cache/logs/submitter_*.log` に保存されます。
+
+## ファイル変更の範囲
+
+GUI 自身が直接ファイルを作成・編集するのは以下のみです：
+
+- **フィット範囲の「保存」ボタン**: `param-maker/config/<対象>.txt`（git 管理外）。内容が変更される場合は事前に `param-maker/config/backup/` へバックアップを作成します。
+- **ログ・一時ディレクトリ**: `gui/.cache/logs/` および `gui/.cache/tmp/`（いずれも `.gitignore` 済み）。
+
+run 切り替え、PDF 閲覧、`Jobs` 表示、および **Submitter / `param_writer` の確認モーダル表示・キャンセル**自体は副作用ゼロで、承認後にのみ各コマンドを実行します。
 
 ## テスト・検証
 
