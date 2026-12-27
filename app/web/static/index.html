@@ -4,20 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Counter Calibration GUI</title>
-  <link rel="stylesheet" href="/static/styles.css?v=9">
+  <link rel="stylesheet" href="/static/styles.css?v=10">
 </head>
 <body>
   <div class="app-shell">
-    <!-- Slim Single-Row Header -->
+    <!-- Fluent 2 Command Header -->
     <header class="top-bar">
       <div class="top-left">
+        <span class="brand-title">Counter Calibration</span>
         <label class="top-label" for="run-input">Run:</label>
         <div class="run-stepper">
-          <button id="prev-run-btn" class="btn btn-dark run-step-btn" title="前の有効なrun">◀</button>
+          <button id="prev-run-btn" class="btn btn-subtle run-step-btn" title="前の有効なrun">◀</button>
           <input id="run-input" type="text" inputmode="numeric" value="7000" class="run-input">
-          <button id="next-run-btn" class="btn btn-dark run-step-btn" title="次の有効なrun">▶</button>
+          <button id="next-run-btn" class="btn btn-subtle run-step-btn" title="次の有効なrun">▶</button>
         </div>
-        <button id="apply-run-btn" class="btn btn-light">適用</button>
+        <button id="apply-run-btn" class="btn btn-primary">適用</button>
       </div>
 
       <span id="detected-mode-badge" class="mode-badge">判定中...</span>
@@ -26,9 +27,9 @@
 
       <div class="top-right">
         <span id="status-msg" class="top-status"></span>
-        <button id="refresh-btn" class="btn btn-dark">更新</button>
-        <button id="jobs-btn" class="btn btn-dark">Jobs</button>
-        <button id="log-toggle-btn" class="btn btn-dark">Log</button>
+        <button id="refresh-btn" class="btn btn-subtle">更新</button>
+        <button id="jobs-btn" class="btn btn-subtle">Jobs</button>
+        <button id="log-toggle-btn" class="btn btn-subtle">Log</button>
         <button id="top-stop-btn" class="btn btn-danger hidden">停止</button>
       </div>
     </header>
@@ -42,7 +43,7 @@
             <button id="cfg-close-btn" class="btn btn-sm">← 戻る</button>
             <span id="cfg-title" class="cfg-title">フィット範囲編集</span>
             <span id="cfg-dirty-badge" class="dirty-badge hidden">● 未保存</span>
-            <div class="btn-group">
+            <div class="tab-list">
               <button id="cfg-mode-form" class="btn btn-sm active-tab">Form</button>
               <button id="cfg-mode-raw" class="btn btn-sm">Raw</button>
             </div>
@@ -76,7 +77,10 @@
         </div>
 
         <div id="pdf-viewer" class="pdf-viewer">
-          <div id="plot-empty" class="empty-msg">左の手順から PDF ボタンをクリックするか、スクリプトを実行してください。</div>
+          <div id="plot-empty" class="empty-msg">
+            <div class="empty-title">プレビューなし</div>
+            <div class="empty-desc">左の手順から PDF ボタンをクリックするか、スクリプトを実行してください。</div>
+          </div>
           <iframe id="pdf-frame" class="pdf-frame hidden" title="PDF Preview"></iframe>
           <div id="img-scroll" class="img-scroll hidden">
             <img id="img-preview" alt="Plot preview">
@@ -107,6 +111,7 @@
     <div class="modal-body">
       <div class="modal-header">
         <h3>Submitter 実行確認</h3>
+        <span class="spacer"></span>
         <button id="submit-close-btn" class="btn btn-sm">閉じる</button>
       </div>
       <div class="small-bold">以下のコマンドを実行しますか？</div>
@@ -125,6 +130,7 @@
     <div class="modal-body">
       <div class="modal-header">
         <h3>param_writer 実行確認</h3>
+        <span class="spacer"></span>
         <button id="writer-close-btn" class="btn btn-sm">閉じる</button>
       </div>
       <div class="banner banner-warn">
@@ -203,6 +209,6 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

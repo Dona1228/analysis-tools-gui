@@ -322,7 +322,7 @@ function renderWorkflowSteps() {
         const label = w.run_mismatch ? `⚠ ${w.command}` : w.command;
         writerStack.appendChild(
           el("button", {
-            className: "btn btn-writer cmd-btn run-btn",
+            className: `btn btn-writer${w.run_mismatch ? " btn-writer-warn" : ""} cmd-btn run-btn`,
             "data-locked": !w.map_found ? "1" : "0",
             disabled: state.isRunning || !w.map_found ? "disabled" : null,
             title: w.run_mismatch
@@ -452,17 +452,17 @@ function syncRunner(info) {
   const logBtn = $("log-toggle-btn");
   if (running) {
     logBtn.textContent = "Log ● 実行中";
-    logBtn.className = "btn log-running";
+    logBtn.className = "btn btn-subtle log-running";
     setStatus(`実行中: ${info.label}`);
   } else if (info.exit_code === 0) {
     logBtn.textContent = "Log (OK)";
-    logBtn.className = "btn log-ok";
+    logBtn.className = "btn btn-subtle log-ok";
   } else if (info.exit_code !== null && info.exit_code !== undefined) {
     logBtn.textContent = `Log (ERR:${info.exit_code})`;
-    logBtn.className = "btn log-err";
+    logBtn.className = "btn btn-subtle log-err";
   } else {
     logBtn.textContent = "Log";
-    logBtn.className = "btn btn-dark";
+    logBtn.className = "btn btn-subtle";
   }
 
   if (info.log_file) {
@@ -530,10 +530,10 @@ function syncSubmitterSummary(summary) {
   const jobsBtn = $("jobs-btn");
   if (count > 0) {
     jobsBtn.textContent = `Jobs (${count} 実行中)`;
-    jobsBtn.className = "btn jobs-running";
+    jobsBtn.className = "btn btn-subtle jobs-running";
   } else {
     jobsBtn.textContent = "Jobs";
-    jobsBtn.className = "btn btn-dark";
+    jobsBtn.className = "btn btn-subtle";
   }
 
   updateSubmitterButtons();
@@ -601,7 +601,7 @@ function renderActiveJobsTable(activeJobs, lsf) {
   tbody.innerHTML = "";
   if (!activeJobs || activeJobs.length === 0) {
     tbody.appendChild(
-      el("tr", {}, el("td", { colSpan: "6", style: "color:#64748b" }, "現在実行中のジョブはありません"))
+      el("tr", {}, el("td", { colSpan: "6", className: "empty-cell" }, "現在実行中のジョブはありません"))
     );
     return;
   }
@@ -636,7 +636,7 @@ function renderActiveJobsTable(activeJobs, lsf) {
       el("tr", {},
         el("td", {}, runText),
         el("td", {}, j.name || "-"),
-        el("td", { className: cls }, j.status || "-"),
+        el("td", {}, el("span", { className: `status-badge ${cls}` }, j.status || "-")),
         el("td", { title: j.summary || "" }, j.summary || "-"),
         el("td", {}, j.updated_at || j.started_at || "-"),
         el("td", {}, cell)
@@ -846,8 +846,8 @@ function renderConfigForm(structured) {
   if (structured.kind === "tof_mip_fit_range") {
     const group = el("div", { className: "config-group" });
     group.appendChild(
-      el("div", { className: "modal-header", style: "margin-bottom:6px" },
-        el("h4", { style: "margin:0" }, "MIP Landau Fit Range"),
+      el("div", { className: "config-group-head" },
+        el("h4", {}, "MIP Landau Fit Range"),
         el("span", { className: "spacer" }),
         el("button", {
           className: "btn btn-sm",
@@ -878,8 +878,8 @@ function renderConfigForm(structured) {
   if (structured.kind === "tof_stof_fit_range" || structured.kind === "tof_cstof_fit_range") {
     const group = el("div", { className: "config-group" });
     group.appendChild(
-      el("div", { className: "modal-header", style: "margin-bottom:6px" },
-        el("h4", { style: "margin:0" }, `Fit Range [${structured.hist_lo}, ${structured.hist_hi}] ns`),
+      el("div", { className: "config-group-head" },
+        el("h4", {}, `Fit Range [${structured.hist_lo}, ${structured.hist_hi}] ns`),
         el("span", { className: "spacer" }),
         el("button", {
           className: "btn btn-sm",
@@ -992,7 +992,7 @@ async function loadJobsModal() {
     jBody.innerHTML = "";
     for (const j of data.jobs.jobs || []) {
       const cls = j.overall === "DONE" ? "stat-done" : j.overall === "ERROR" ? "stat-err" : "stat-run";
-      jBody.appendChild(el("tr", {}, el("td", {}, j.name), el("td", { className: cls }, j.overall), el("td", {}, j.mtime), el("td", {}, j.summary)));
+      jBody.appendChild(el("tr", {}, el("td", {}, j.name), el("td", {}, el("span", { className: `status-badge ${cls}` }, j.overall)), el("td", {}, j.mtime), el("td", {}, j.summary)));
     }
     const tErr = data.tmux.error || "";
     $("tmux-err").textContent = tErr;
