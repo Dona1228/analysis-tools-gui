@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Counter Calibration GUI</title>
-  <link rel="stylesheet" href="/static/styles.css?v=10">
+  <link rel="stylesheet" href="/static/styles.css?v=12">
 </head>
 <body>
   <div class="app-shell">
@@ -125,6 +125,23 @@
     </div>
   </dialog>
 
+  <!-- Script Confirm Dialog -->
+  <dialog id="script-dialog" class="modal modal-medium">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h3>スクリプト実行確認</h3>
+        <span class="spacer"></span>
+        <button id="script-close-btn" class="btn btn-sm">閉じる</button>
+      </div>
+      <div class="small-bold">以下のコマンドを実行しますか？</div>
+      <input id="script-cmd-input" type="text" readonly class="mono-input">
+      <div class="modal-footer">
+        <button id="script-cancel-btn" class="btn">キャンセル</button>
+        <button id="script-confirm-btn" class="btn btn-primary">スクリプト実行</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- param_writer Confirm Modal -->
   <dialog id="writer-dialog" class="modal modal-medium">
     <div class="modal-body">
@@ -209,6 +226,6 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>

@@ -178,44 +178,18 @@ a:focus-visible {
   padding-bottom: 0;
 }
 
-/* Fluent 2 Tint Badge */
+/* Plain undecorated analysis mode label */
 .mode-badge {
   display: inline-flex;
   align-items: center;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: var(--borderRadiusMedium);
-  font-size: 12px;
+  padding: 0 4px;
+  font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
-  background: var(--colorNeutralBackground4);
-  color: var(--colorNeutralForeground2);
-  border: 1px solid var(--colorNeutralStroke1);
-}
-.mode-badge.mode-switch {
-  background: var(--colorBrandBackground2);
-  color: var(--colorBrandForeground2);
-  border-color: var(--colorBrandStroke2);
-}
-.mode-badge.mode-rfphc {
-  background: var(--colorStatusWarningBg);
-  color: var(--colorStatusWarningFg);
-  border-color: var(--colorStatusWarningBorder);
-}
-.mode-badge.mode-100 {
-  background: var(--colorStatusTealBg);
-  color: var(--colorStatusTealFg);
-  border-color: var(--colorStatusTealBorder);
-}
-.mode-badge.mode-10 {
-  background: var(--colorStatusPurpleBg);
-  color: var(--colorStatusPurpleFg);
-  border-color: var(--colorStatusPurpleBorder);
-}
-.mode-badge.mode-invalid {
-  background: var(--colorStatusDangerBg);
-  color: var(--colorStatusDangerFg);
-  border-color: var(--colorStatusDangerBorder);
+  background: transparent;
+  color: var(--colorNeutralForeground1);
+  border: none;
+  border-radius: 0;
 }
 
 .top-status {
@@ -623,35 +597,33 @@ a:focus-visible {
   line-height: 1.35;
 }
 
-.btn-submitter {
-  background: var(--colorStatusWarningBg);
-  border: 1px solid var(--colorStatusWarningBorder);
-  color: var(--colorStatusWarningFg);
+.btn-submitter,
+.btn-script,
+.btn-writer {
+  background: var(--colorBrandBackground2);
+  border: 1px solid var(--colorBrandStroke2);
+  border-bottom-color: var(--colorBrandStroke1);
+  color: var(--colorBrandForeground2);
+  font-weight: 600;
 }
-.btn-submitter:hover:not(:disabled) {
-  background: #ffefe2;
-  border-color: #f4b68c;
-  color: var(--colorStatusWarningFg);
+.btn-submitter:hover:not(:disabled),
+.btn-script:hover:not(:disabled),
+.btn-writer:hover:not(:disabled) {
+  background: var(--colorBrandBackground2Hover);
+  border-color: var(--colorBrandStroke1);
+  color: var(--colorBrandBackgroundPressed);
+}
+.btn-submitter:active:not(:disabled),
+.btn-script:active:not(:disabled),
+.btn-writer:active:not(:disabled) {
+  background: #b4d6fa;
+  border-color: var(--colorBrandBackgroundHover);
 }
 .submitter-btn-active,
 .btn-submitter.submitter-btn-active:disabled {
-  background: var(--colorBrandBackground2);
-  border-color: var(--colorBrandStroke2);
-  color: var(--colorBrandForeground1);
-}
-
-.btn-script {
-  background: var(--colorNeutralBackground1);
-  border: 1px solid var(--colorNeutralStroke1);
-  border-bottom-color: var(--colorNeutralStroke1Pressed);
-  border-left: 3px solid var(--colorBrandBackground);
-  color: var(--colorNeutralForeground1);
-}
-.btn-script:hover:not(:disabled) {
-  background: var(--colorNeutralBackground1Hover);
-  border-color: var(--colorNeutralStroke1Hover);
-  border-bottom-color: var(--colorNeutralStroke1Pressed);
-  border-left-color: var(--colorBrandBackgroundHover);
+  background: var(--colorNeutralBackground3);
+  border-color: var(--colorNeutralStroke2);
+  color: var(--colorNeutralForegroundDisabled);
 }
 
 .pdf-row {
@@ -664,9 +636,10 @@ a:focus-visible {
 .btn-pdf {
   height: 26px;
   padding: 0 9px;
-  background: var(--colorBrandBackground2);
-  border: 1px solid var(--colorBrandStroke2);
-  color: var(--colorBrandForeground2);
+  background: var(--colorNeutralBackground1);
+  border: 1px solid var(--colorNeutralStroke1);
+  border-bottom-color: var(--colorNeutralStroke1Pressed);
+  color: var(--colorNeutralForeground1);
   font-family: var(--fontFamilyMonospace);
   font-size: 11px;
   font-weight: 500;
@@ -676,13 +649,15 @@ a:focus-visible {
   text-overflow: ellipsis;
 }
 .btn-pdf:hover:not(:disabled) {
-  background: var(--colorBrandBackground2Hover);
-  border-color: var(--colorBrandStroke1);
+  background: var(--colorNeutralBackground1Hover);
+  border-color: var(--colorNeutralStroke1Hover);
+  border-bottom-color: var(--colorNeutralStroke1Pressed);
 }
 .btn-pdf.selected {
-  background: var(--colorBrandBackground);
-  color: var(--colorNeutralForegroundOnBrand);
-  border-color: transparent;
+  background: #e6e6e6;
+  color: var(--colorNeutralForeground1);
+  border-color: var(--colorNeutralStrokeAccessible);
+  font-weight: 600;
 }
 
 .btn-cfg {
@@ -694,26 +669,6 @@ a:focus-visible {
   color: var(--colorNeutralForeground1);
   font-size: 11.5px;
   border-radius: var(--borderRadiusMedium);
-}
-
-.btn-writer {
-  background: var(--colorStatusWarningBg);
-  border: 1px solid var(--colorStatusWarningBorder);
-  color: var(--colorStatusWarningFg);
-}
-.btn-writer:hover:not(:disabled) {
-  background: #ffefe2;
-  border-color: #f4b68c;
-  color: var(--colorStatusWarningFg);
-}
-.btn-writer-warn {
-  background: var(--colorStatusDangerBg);
-  border: 1px solid var(--colorStatusDangerBorder);
-  color: var(--colorStatusDangerFg);
-}
-.btn-writer-warn:hover:not(:disabled) {
-  background: #fae1e3;
-  border-color: #e48b94;
 }
 
 .no-pdf {

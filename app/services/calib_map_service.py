@@ -115,10 +115,10 @@ class CalibMapService:
         """Auto-detect Counter workflow mode from filename_run in RF.toml / TOF.toml.
 
         Priority:
-          1. RF.toml FILLING / HDPRM filename_run -> mode_switch (モード切り替えの時)
+          1. RF.toml FILLING / HDPRM filename_run -> mode_switch (モード切り替え)
           2. RF.toml HDPHC only filename_run -> rf_phc_update (RF PHC更新（要確認）)
-          3. TOF.toml HDPHC filename_run -> every_100_runs (100runに1回param)
-          4. TOF.toml HDPRM filename_run -> every_10_runs (10runに1回param)
+          3. TOF.toml HDPHC filename_run -> every_100_runs (100 runに1回)
+          4. TOF.toml HDPRM filename_run -> every_10_runs (10 runに1回)
           5. Otherwise -> invalid run number warning
         """
         run_int = int(target_run)
@@ -144,7 +144,7 @@ class CalibMapService:
             return {
                 "valid": True,
                 "mode": "mode_switch",
-                "mode_label": "モード切り替えの時",
+                "mode_label": "モード切り替え",
                 "step_ids": ("step_1", "step_2", "step_3", "step_4", "step_5"),
                 "reason": f"run {run_int} は RF.toml (FILLING/HDPRM) の filename_run に一致",
                 "warnings": [],
@@ -163,23 +163,23 @@ class CalibMapService:
             if run_int in tof_hdphc_runs:
                 step_ids: tuple[str, ...] = ("step_2", "step_3", "step_4", "step_5")
                 warning = (
-                    f"run {run_int} は通常の手順表（モード切り替え / 100run / 10run）に当てはまらない変則パターンです。"
+                    f"run {run_int} は通常の手順表（モード切り替え / 100 runに1回 / 10 runに1回）に当てはまらない変則パターンです。"
                     f"RF のモード切り替えはありません（{rf_hdprm_fn} から継続）が、"
-                    "RF の PHC と TOF（100run）のパラメータが切り替わっています。"
+                    "RF の PHC と TOF（100 runに1回）のパラメータが切り替わっています。"
                     "① を除いた ②〜⑤ を表示しているため、解析内容に問題ないか確認してから実行してください。"
                 )
             elif run_int in tof_hdprm_runs:
                 step_ids = ("step_2", "step_3")
                 warning = (
-                    f"run {run_int} は通常の手順表（モード切り替え / 100run / 10run）に当てはまらない変則パターンです。"
+                    f"run {run_int} は通常の手順表（モード切り替え / 100 runに1回 / 10 runに1回）に当てはまらない変則パターンです。"
                     f"RF のモード切り替えはありません（{rf_hdprm_fn} から継続）が、"
-                    "RF の PHC と TOF（10run）のパラメータが切り替わっています。"
+                    "RF の PHC と TOF（10 runに1回）のパラメータが切り替わっています。"
                     "① を除いた ②・③ を表示しているため、解析内容に問題ないか確認してから実行してください。"
                 )
             else:
                 step_ids = ("step_2",)
                 warning = (
-                    f"run {run_int} は通常の手順表（モード切り替え / 100run / 10run）に当てはまらない変則パターンです。"
+                    f"run {run_int} は通常の手順表（モード切り替え / 100 runに1回 / 10 runに1回）に当てはまらない変則パターンです。"
                     f"RF のモード切り替えはありません（{rf_hdprm_fn} から継続）が、"
                     "RF の PHC パラメータのみ切り替わっています。"
                     "② のみ表示しているため、解析内容に問題ないか確認してから実行してください。"
@@ -200,7 +200,7 @@ class CalibMapService:
             return {
                 "valid": True,
                 "mode": "every_100_runs",
-                "mode_label": "100runに1回param",
+                "mode_label": "100 runに1回",
                 "step_ids": ("step_3", "step_4", "step_5"),
                 "reason": f"run {run_int} は TOF.toml (HDPHC) の filename_run に一致",
                 "warnings": [],
@@ -213,7 +213,7 @@ class CalibMapService:
             return {
                 "valid": True,
                 "mode": "every_10_runs",
-                "mode_label": "10runに1回param",
+                "mode_label": "10 runに1回",
                 "step_ids": ("step_3",),
                 "reason": f"run {run_int} は TOF.toml (HDPRM) の filename_run に一致",
                 "warnings": [],
@@ -239,13 +239,13 @@ class CalibMapService:
                 continue
             seen_runs.add(cand)
             if cand in rf_hdprm_runs:
-                cand_label = f"{cand} (モード切り替えの時)"
+                cand_label = f"{cand} (モード切り替え)"
             elif cand in rf_hdphc_runs:
                 cand_label = f"{cand} (変則パターン（要確認）)"
             elif cand in tof_hdphc_runs:
-                cand_label = f"{cand} (100runに1回param)"
+                cand_label = f"{cand} (100 runに1回)"
             else:
-                cand_label = f"{cand} (10runに1回param)"
+                cand_label = f"{cand} (10 runに1回)"
             suggestions.append({"run": cand, "label": cand_label})
 
         return {

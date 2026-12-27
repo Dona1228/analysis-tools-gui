@@ -23,6 +23,7 @@ const state = {
   configMode: "form",
   configDirty: false,
   pendingSubmit: null,
+  pendingScript: null,
   pendingWriter: null,
   activeTmuxRuns: new Set(),
   workflowReqSeq: 0,
@@ -165,9 +166,22 @@ function updateRunStepButtons() {
     : "次の有効な run はありません";
 }
 
+const MODE_LABELS = {
+  mode_switch: "モード切り替え",
+  every_10_runs: "10 runに1回",
+  every_100_runs: "100 runに1回",
+};
+
+function normalizeModeText(text) {
+  return String(text || "")
+    .replace(/モード切り替えの時/g, "モード切り替え")
+    .replace(/100runに1回param/g, "100 runに1回")
+    .replace(/10runに1回param/g, "10 runに1回");
+}
+
 function updateModeBadge(wf) {
   const badge = $("detected-mode-badge");
-  badge.textContent = wf.mode_label || "不明";
+  badge.textContent = (wf.valid && MODE_LABELS[wf.mode]) || normalizeModeText(wf.mode_label) || "不明";
   badge.title = wf.reason || wf.error || "";
   if (!wf.valid) {
     badge.className = "mode-badge mode-invalid";
@@ -204,7 +218,7 @@ function renderWorkflowSteps() {
               state.currentPlotPath = "";
               loadWorkflow(true);
             },
-          }, `run ${s.label} を開く`)
+          }, `run ${normalizeModeText(s.label)} を開く`)
         );
       }
       box.appendChild(el("div", { className: "invalid-run-desc" }, "この run をカバーする filename_run 候補:"));
@@ -280,7 +294,7 @@ function renderWorkflowSteps() {
             className: "btn btn-script cmd-btn run-btn",
             disabled: state.isRunning ? "disabled" : null,
             title: `python3 ${sc.script_rel} ${sc.run_arg}`,
-            onClick: () => runWorkflowScript(sc.script_id, sc.run_arg, item.item_id),
+            onClick: () => openScriptModal(sc, item.item_id),
           }, cmdLabel)
         );
       }
@@ -322,7 +336,7 @@ function renderWorkflowSteps() {
         const label = w.run_mismatch ? `⚠ ${w.command}` : w.command;
         writerStack.appendChild(
           el("button", {
-            className: `btn btn-writer${w.run_mismatch ? " btn-writer-warn" : ""} cmd-btn run-btn`,
+            className: "btn btn-writer cmd-btn run-btn",
             "data-locked": !w.map_found ? "1" : "0",
             disabled: state.isRunning || !w.map_found ? "disabled" : null,
             title: w.run_mismatch
@@ -948,6 +962,19 @@ function openSubmitterModal(runNo, key) {
 }
 
 // ------------------------------------------------------------------
+// Script Confirm Modal
+// ------------------------------------------------------------------
+function openScriptModal(sc, itemId = "") {
+  state.pendingScript = {
+    script_id: sc.script_id,
+    run_arg: Number(sc.run_arg),
+    item_id: itemId || "",
+  };
+  $("script-cmd-input").value = `python3 ${sc.script_rel} ${sc.run_arg}`;
+  $("script-dialog").showModal();
+}
+
+// ------------------------------------------------------------------
 // param_writer Confirm Modal
 // ------------------------------------------------------------------
 function openWriterModal(w) {
@@ -1161,6 +1188,16 @@ function wireEvents() {
       }
       setStatus(`Submitter 起動失敗: ${err.message}`);
     }
+  });
+
+  // Script Modal
+  $("script-close-btn").addEventListener("click", () => $("script-dialog").close());
+  $("script-cancel-btn").addEventListener("click", () => $("script-dialog").close());
+  $("script-confirm-btn").addEventListener("click", async () => {
+    $("script-dialog").close();
+    if (!state.pendingScript) return;
+    const { script_id, run_arg, item_id } = state.pendingScript;
+    await runWorkflowScript(script_id, run_arg, item_id);
   });
 
   // param_writer Modal

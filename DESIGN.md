@@ -20,7 +20,7 @@
 ### 原則（Single Source of Truth）
 - `calib-run-map/*.toml` のパースは独自実装せず、`script/module/calib_run_map.py` をそのまま import する。
 - `param_writer` の実行は `COUNTER_WRITER_ALLOWLIST` で許可された `(param_type, detector)` のみに限定する。
-- 共有 `param/` の書き換え（`param_writer`）やバッチ投入（`Submitter.py`）は事前コマンド確認モーダルを挟む（モーダル表示自体は副作用ゼロで、承認後にのみコマンドを直接実行する）。
+- 共有 `param/` の書き換え（`param_writer`）・解析スクリプト実行・バッチ投入（`Submitter.py`）は事前コマンド確認モーダルを挟む（モーダル表示自体は副作用ゼロで、承認後にのみコマンドを直接実行する）。
 
 ---
 
@@ -87,10 +87,10 @@ flowchart LR
 ### モード自動判定ルール（タブ分割なし）
 ユーザー入力の `run` 番号に対し、以下の優先順で判定する：
 
-1. `RF.toml`（`FILLING` / `HDPRM`）の `filename_run` に含まれる → **`mode_switch`（モード切り替えの時）**：① → ② → ③ → ④ → ⑤
+1. `RF.toml`（`FILLING` / `HDPRM`）の `filename_run` に含まれる → **`mode_switch`（モード切り替え）**：① → ② → ③ → ④ → ⑤
 2. 上記以外で `RF.toml`（`HDPHC`）の `filename_run` に含まれる → **`rf_phc_update`（変則パターン（要確認））**：Step ① を除外し、解析内容確認のアラートを表示（`TOF.HDPHC` にも一致すれば ②〜⑤、`TOF.HDPRM` のみなら ②〜③、それ以外は ②）
-3. 上記以外で `TOF.toml`（`HDPHC`）の `filename_run` に含まれる → **`every_100_runs`（100runに1回param）**：③ → ④ → ⑤
-4. 上記以外で `TOF.toml`（`HDPRM`）の `filename_run` に含まれる → **`every_10_runs`（10runに1回param）**：③
+3. 上記以外で `TOF.toml`（`HDPHC`）の `filename_run` に含まれる → **`every_100_runs`（100 runに1回）**：③ → ④ → ⑤
+4. 上記以外で `TOF.toml`（`HDPRM`）の `filename_run` に含まれる → **`every_10_runs`（10 runに1回）**：③
 5. いずれにも含まれない → **無効な run 番号**として警告表示（対象 run をカバーする `filename_run` があれば候補ボタンを提示）
 
 `all_valid_runs = sorted(rf_hdprm_runs | rf_hdphc_runs | tof_hdphc_runs | tof_hdprm_runs)` から `prev_valid_run` / `next_valid_run` を算出し、上部バーの `◀` / `▶` ボタン（および入力欄の `↓` / `↑` キー）で有効な run 番号間を直接移動できる。
@@ -139,12 +139,12 @@ flowchart LR
 ## 6. UI / UX 設計
 
 - **デザインシステム**: **Microsoft Fluent 2（`webLightTheme`、外部依存・CDN ゼロ）** のデザイントークンを採用し、`Card`・`TabList`・`MessageBar`・`Dialog`・`DataGrid` の構成で統一。
-- **スリム 1 行ヘッダー（48px）**: `Run:`（`◀` / テキスト入力 / `▶` / `適用`）、自動判定モードバッジ、`更新`、`Jobs`（実行中ジョブがある場合は件数バッジ表示。GUI 再起動後も `tmux` 等から継続検出）、`Log`（実行状態バッジ付き）、実行中のみ `停止`。
+- **スリム 1 行ヘッダー（48px）**: `Run:`（`◀` / テキスト入力 / `▶` / `適用`）、自動判定の解析内容表示（装飾なしプレーンテキスト）、`更新`、`Jobs`（実行中ジョブがある場合は件数バッジ表示。GUI 再起動後も `tmux` 等から継続検出）、`Log`（実行状態バッジ付き）、実行中のみ `停止`。
 - **2 カラム構成（左 430px / 右 残り全幅）**:
-  - 左ペイン（通常時）: ステップカード（`.step-card` は `flex: 0 0 auto; overflow: visible;` で下部切れを防止）。変則パターン時は最上部に警告アラートを表示。各ステップ内に `1. Submitter` → `2. スクリプト実行` → `3. PDF確認 / フィット範囲` → `4. param_writer` を縦配置し、実行コマンドをそのままボタン表記にする（別 run の `param/` を参照する項目・writer には警告表示）。
+  - 左ペイン（通常時）: ステップカード（`.step-card` は `flex: 0 0 auto; overflow: visible;` で下部切れを防止）。変則パターン時は最上部に警告アラートを表示。各ステップ内に `1. Submitter` → `2. スクリプト実行` → `3. PDF確認 / フィット範囲` → `4. param_writer` を縦配置し、実行コマンドをそのままボタン表記にする（Submitter・スクリプト・`param_writer` は Fluent 2 Brand ティントの統一デザインで、いずれも実行前に確認モーダルを表示）。
   - 左ペイン（編集時）: `フィット範囲` クリックで手順リストと入れ替わり、**右側の PDF を拡大・スクロールしたまま編集可能**。`Form` ⇄ `Raw` 切替時は `/api/config/convert` で相互同期・検証し、未保存のまま離脱・Run 変更・再読込・Template 適用する場合は確認ダイアログ（および `beforeunload`）を表示する。
   - 右ペイン: ブラウザ標準 PDF ビューア（`<iframe src="/api/artifact?...">`）を全高で配置。`PDF最大化` で画面幅 100% 表示が可能。スクリプト完了時は新規作成または `mtime` 更新された PDF へ自動切替する。
-- **オンデマンドモーダル**: Console Log・Jobs（`実行中のジョブ` / LSF サマリ / `runmanager/stat` / `tmux`）・Submitter ログ・Submitter 確認（同一 run の稼働中 `tmux` 警告付き）・`param_writer` 確認（異 run 書き換え警告付き）はクリック時のみ `<dialog>` で表示し、通常作業時の画面領域を圧迫しない。
+- **オンデマンドモーダル**: Console Log・Jobs（`実行中のジョブ` / LSF サマリ / `runmanager/stat` / `tmux`）・Submitter ログ・Submitter 確認（同一 run の稼働中 `tmux` 警告付き）・スクリプト確認・`param_writer` 確認（異 run 書き換え警告付き）はクリック時のみ `<dialog>` で表示し、通常作業時の画面領域を圧迫しない。
 
 ---
 

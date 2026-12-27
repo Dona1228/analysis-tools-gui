@@ -424,7 +424,7 @@ COUNTER_WORKFLOW_STEPS: dict[str, WorkflowStepSpec] = {
 COUNTER_WORKFLOW_MODES: tuple[WorkflowModeSpec, ...] = (
     WorkflowModeSpec(
         mode_id="mode_switch",
-        label="モード切り替えの時",
+        label="モード切り替え",
         step_ids=("step_1", "step_2", "step_3", "step_4", "step_5"),
     ),
     WorkflowModeSpec(
@@ -434,12 +434,12 @@ COUNTER_WORKFLOW_MODES: tuple[WorkflowModeSpec, ...] = (
     ),
     WorkflowModeSpec(
         mode_id="every_10_runs",
-        label="10runに1回param",
+        label="10 runに1回",
         step_ids=("step_3",),
     ),
     WorkflowModeSpec(
         mode_id="every_100_runs",
-        label="100runに1回param",
+        label="100 runに1回",
         step_ids=("step_3", "step_4", "step_5"),
     ),
 )
