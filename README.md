@@ -1,4 +1,4 @@
-# Counter Calibration GUI
+# analysis-tools-gui
 
 `analysis-tools` の Counter 系（**RF / T0 / TOF / TAG**）キャリブレーション（`ver 2.0` フロー）を、ブラウザ上で上から順番に進められる Web GUI です。
 
