@@ -28,16 +28,17 @@
 
 `/group/had/sks/Users/AIforKEKCC.md` を踏まえ、以下のガードをコードレベルで実装している。
 
-1. **ループバック限定バインド**: `validate_loopback_host()` で `127.0.0.1` / `localhost` 以外（`0.0.0.0` 等）を拒否し、ソケットは常に `127.0.0.1` にバインドする。
-2. **フォアグラウンド実行のみ**: デーモン化・自動再起動・定期バッチ投入は行わず、`Ctrl-C` で終了する。
-3. **Host / Origin チェック**: `Host` および `POST` の `Origin` ヘッダーのホスト名が `127.0.0.1` / `localhost` / `::1` 以外なら `403` で拒否する（DNS rebinding・CSRF 対策、IPv6 ループバックアクセス対応）。
-4. **パス閉じ込め（Path Confinement）**: `/api/artifact` は `output/pdf` と `output/txt` 配下、`/static/*` は `app/web/static/` 配下に `.resolve()` + `is_relative_to()` で厳格に制限する。
-5. **実行許可リスト（Allowlist）**:
+1. **ループバック限定バインド＋UID ベース自動ポート**: `validate_loopback_host()` で `127.0.0.1` / `localhost` 以外（`0.0.0.0` 等）を拒否し、ソケットは常に `127.0.0.1` にバインドする。`--port` / `GUI_PORT` 未指定時は `18000 + (os.getuid() % 10000)` を基本ポートとして、使用中なら空きポートへ自動フォールバックする。
+2. **起動時ワンタイムトークン認証**: `secrets.token_urlsafe(24)`（192 bit）をプロセス内部で生成し（CLI 引数・ログファイルには出力しない）、標準出力の `Auth URL`（`?token=...`）初回アクセス時に定数時間比較（`hmac.compare_digest`）で検証して、ポートスコープの `HttpOnly; SameSite=Strict` Cookie（`counter_gui_auth_<port>`）を発行して `/` へ `302` リダイレクトする。未認証リクエストはすべて `403` で拒否し、同一ワークサーバー上の他ユーザーからの誤接続・アクセスを防止する。
+3. **フォアグラウンド実行のみ**: デーモン化・自動再起動・定期バッチ投入は行わず、`Ctrl-C` で終了する。
+4. **Host / Origin チェック**: `Host` および `POST` の `Origin` ヘッダーのホスト名が `127.0.0.1` / `localhost` / `::1` 以外なら `403` で拒否する（DNS rebinding・CSRF 対策、IPv6 ループバックアクセス対応）。
+5. **パス閉じ込め（Path Confinement）**: `/api/artifact` は `output/pdf` と `output/txt` 配下、`/static/*` は `app/web/static/` 配下に `.resolve()` + `is_relative_to()` で厳格に制限する。
+6. **実行許可リスト（Allowlist）**:
    - スクリプト実行は `WORKFLOW_SCRIPTS_BY_ID` に定義されたもののみ。
    - Submitter 起動は `COUNTER_SUBMITTER_OPTIONS` に定義されたキーのみ。
    - `param_writer` 実行は `COUNTER_WRITER_ALLOWLIST` に定義された `(param_type, detector)` のみ。
-6. **`/tmp` 非使用**: 実行ログ（`gui/.cache/logs/`）と `TMPDIR`（`gui/.cache/tmp/`）はすべて `gui/.cache/` 配下に置く（`.gitignore` 済み）。
-7. **アクセスサーバーでのポート転送禁止**: KEKCC 規約によりアクセスサーバー（`sshcc*.kek.jp` 等）ではポートフォワーディングが許可されていない。アクセスサーバー上での起動やアクセスサーバー経由のポート転送は行わず、規約で許可された接続先（ワークサーバーへの直接接続等）でのみ利用する。
+7. **`/tmp` 非使用・権限保護**: 実行ログ（`<gui_dir>/.cache/logs/`）と `TMPDIR`（`<gui_dir>/.cache/tmp/`）は実 GUI ディレクトリ配下の `.cache/` に置き（`chmod 700`、`.gitignore` 済み）、`/tmp` は使用しない。
+8. **アクセスサーバーでのポート転送禁止**: KEKCC 規約によりアクセスサーバー（`sshcc*.kek.jp` 等）ではポートフォワーディングが許可されていない。アクセスサーバー上での起動やアクセスサーバー経由のポート転送は行わず、規約で許可された接続先（ワークサーバーへの直接接続等）でのみ利用する。
 
 ---
 
@@ -68,8 +69,8 @@ flowchart LR
 ### モジュール一覧
 | パス | 責務 |
 |---|---|
-| `launch.sh` | Python 3（`GUI_PYTHON` / `python3`）の配置ディレクトリを `PATH` 先頭に追加し、Web UI（`127.0.0.1:${GUI_PORT:-8765}`）を起動。`TMPDIR` を `gui/.cache/tmp` に設定 |
-| `app/paths.py` | リポジトリ内パスの一元管理（`RepoPaths`）と `script/` import 補助 |
+| `launch.sh` | Python 3（`GUI_PYTHON` / `python3`）の配置ディレクトリを `PATH` 先頭に追加し、Web UI（`127.0.0.1`、未指定時は UID ベース自動ポート＋フォールバック、`GUI_PORT` 指定時は固定）を起動。`TMPDIR` を `<gui_dir>/.cache/tmp`（`chmod 700`）に設定 |
+| `app/paths.py` | リポジトリ内パスの一元管理（`RepoPaths`、`gui_root` による実 GUI ディレクトリ解決）と `script/` import 補助 |
 | `app/workflow_registry.py` | Counter 系 `ver 2.0` 手順（モード・ステップ①〜⑤・スクリプト・PDF パターン・Config・writer）の宣言的定義 |
 | `app/services/calib_map_service.py` | `calib_run_map.py` ラッパー、モード自動判定、前後有効 run 算出、ステップ評価・PDF 探索 |
 | `app/services/config_service.py` | 全 6 種フィット範囲設定のパース・バリデーション・コメント保持シリアライズ・バックアップ付き原子書き込み |
@@ -77,7 +78,7 @@ flowchart LR
 | `app/services/job_monitor_service.py` | `tmux list-sessions`・`runmanager/stat/*.json`（`fcntl.LOCK_SH` 共有ロック付き）・`bjobs -w` の読み取り専用監視と「実行中のジョブ」集約（`session`/`batch` 単位での GUI ジョブ紐付け、6 時間超の放置非 Submitter JSON 除外） |
 | `app/services/submitter_job_service.py` | Submitter 専用の並行プロセス管理（`start_new_session` + `os.killpg` 停止、`stdin=DEVNULL`、`GIT_TERMINAL_PROMPT=0`）・`conf.sh` 初期化フェーズ追跡・重複 `(run, key)` 起動ガード・個別ログ永続化（`gui/.cache/logs/submitter_*.log`） |
 | `app/services/web_runner_service.py` | 単一子プロセスの実行管理（`start_new_session` + `os.killpg` 停止による `root.exe` 孤児化防止、`stdin=DEVNULL`、`GIT_TERMINAL_PROMPT=0`）・単調増加オフセットの増分ログバッファ・`gui/.cache/logs/gui_YYYYmmdd.log` への自動永続化 |
-| `app/web/server.py` | ループバック限定 `ThreadingHTTPServer` と REST JSON API / 静的・成果物配信 |
+| `app/web/server.py` | ループバック限定 `ThreadingHTTPServer`、UID ベース自動ポート＋フォールバック、起動時トークン認証（`HttpOnly; SameSite=Strict` Cookie）、REST JSON API / 静的・成果物配信 |
 | `app/web/static/{index.html,styles.css,app.js}` | 外部依存ゼロのフロントエンド UI |
 
 ---
@@ -170,7 +171,7 @@ flowchart LR
 - `test_config_service.py`: 全 6 種 Config のテンプレートフォールバック・保存＋バックアップ・異常値拒否（`NaN`/mode 名/`tof_mip` 0/T0 TDC 範囲/`RF_PHC_param` 列数・末尾保持/`rf_fit_conf` 空行なし）
 - `test_job_monitor_service.py`: `runmanager/stat/*.json` 集計（`singlerun.py` 実ステータス対応）・欠損ディレクトリ・GUI 再起動後の実行中ジョブ検出・同一 run の `batch` 単位紐付け・放置 JSON 除外・`bjobs` フォールバック
 - `test_submitter_job_service.py`: Submitter 並行実行・完了ステータス・重複 `(run, key)` 起動拒否・`run_number` 範囲検証・`start session:` 抽出と `conf_phase` 解除・監視停止
-- `test_web_server.py`: ループバック制限、`Host` / `Origin` 拒否と IPv6 `[::1]` 許可、パストラバーサル拒否、モード自動判定、増分ログと単調増加クリア、`/api/config/convert`、出力先不在時の `run-script` 400 拒否、Submitter ジョブ API、`param_writer` 許可リスト検証・第 4 引数 `input_run`、ログファイル出力
+- `test_web_server.py`: ループバック制限、`Host` / `Origin` 拒否と IPv6 `[::1]` 許可、パストラバーサル拒否、モード自動判定、増分ログと単調増加クリア、`/api/config/convert`、出力先不在時の `run-script` 400 拒否、Submitter ジョブ API、`param_writer` 許可リスト検証・第 4 引数 `input_run`、ログファイル出力、カスタム `gui_dir` 解決、UID ベース自動ポート・フォールバック、起動時トークン／Cookie 認証フロー
 
 ### 今後の拡張候補
 1. **GUI 終了後も機能する Submitter 完了メール通知**: `Submitter.py --notify` 連携など、GUI プロセスを閉じても完了通知が届く構成での実装。

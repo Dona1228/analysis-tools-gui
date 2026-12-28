@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import hmac
 import json
 import mimetypes
+import os
+import secrets
 import sys
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -28,6 +33,9 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 ALLOWED_BIND_HOSTS = {"127.0.0.1", "localhost"}
 ALLOWED_CLIENT_HOSTS = {"127.0.0.1", "localhost", "::1"}
 SUBMITTER_KEY_SET = {opt.key for opt in COUNTER_SUBMITTER_OPTIONS}
+DEFAULT_PORT_BASE = 18000
+DEFAULT_PORT_SPAN = 10000
+PORT_FALLBACK_ATTEMPTS = 20
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -74,11 +82,37 @@ def _guess_content_type(path: Path) -> str:
     return guessed or "application/octet-stream"
 
 
+def default_user_port(uid: int | None = None) -> int:
+    """Return a deterministic per-user default port in [18000, 27999]."""
+    resolved_uid = os.getuid() if uid is None else int(uid)
+    return DEFAULT_PORT_BASE + (resolved_uid % DEFAULT_PORT_SPAN)
+
+
+def generate_auth_token() -> str:
+    """Generate a 192-bit URL-safe startup token for local Web UI authentication."""
+    return secrets.token_urlsafe(24)
+
+
+def _cookie_name_for_port(port: int) -> str:
+    return f"counter_gui_auth_{int(port)}"
+
+
+def _tokens_match(provided: str, expected: str) -> bool:
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
 class WebAppContext:
     """Shared backend service container attached to the HTTP server."""
 
-    def __init__(self, paths: RepoPaths) -> None:
+    def __init__(self, paths: RepoPaths, auth_token: str | None = None) -> None:
         self.paths = paths
+        self.auth_token: str | None = auth_token or None
+        self.cookie_name: str = "counter_gui_auth"
+        try:
+            paths.cache_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(paths.cache_dir, 0o700)
+        except OSError:
+            pass
         self.calib_map = CalibMapService(paths)
         self.config_service = ConfigService(paths)
         self.job_monitor = JobMonitorService(paths)
@@ -155,6 +189,64 @@ class _Handler(BaseHTTPRequestHandler):
         host = (parsed.hostname or "").lower()
         return host in ALLOWED_CLIENT_HOSTS
 
+    def _is_authenticated(self) -> bool:
+        expected = self.ctx.auth_token
+        if not expected:
+            return True
+
+        raw_cookie = self.headers.get("Cookie", "")
+        if raw_cookie:
+            cookie = SimpleCookie()
+            try:
+                cookie.load(raw_cookie)
+            except CookieError:
+                pass
+            else:
+                morsel = cookie.get(self.ctx.cookie_name)
+                if morsel is not None and _tokens_match(morsel.value, expected):
+                    return True
+
+        auth_header = self.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            bearer = auth_header[len("Bearer ") :].strip()
+            if bearer and _tokens_match(bearer, expected):
+                return True
+
+        return False
+
+    def _send_auth_required_html(self) -> None:
+        body = (
+            "<!DOCTYPE html><html lang='ja'><head><meta charset='utf-8'>"
+            "<title>Authentication Required</title></head>"
+            "<body style='font-family:sans-serif;padding:24px;'>"
+            "<h2>認証が必要です (403 Forbidden)</h2>"
+            "<p>サーバーを起動したターミナルに表示されているトークン付き URL"
+            "（<code>?token=...</code>）を開いてください。</p>"
+            "</body></html>"
+        ).encode("utf-8")
+        self.send_response(HTTPStatus.FORBIDDEN)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _send_token_redirect(self, token: str) -> None:
+        self.send_response(HTTPStatus.FOUND)
+        self.send_header("Location", "/")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Set-Cookie",
+            f"{self.ctx.cookie_name}={token}; Path=/; HttpOnly; SameSite=Strict",
+        )
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _serve_file(self, path: Path, inline: bool = True) -> None:
         if not path.is_file():
             self._send_error_json(HTTPStatus.NOT_FOUND, f"File not found: {path.name}")
@@ -164,10 +256,13 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError as exc:
             self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
             return
+        content_type = _guess_content_type(path)
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", _guess_content_type(path))
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if content_type.startswith("text/html"):
+            self.send_header("Referrer-Policy", "no-referrer")
         if inline:
             self.send_header("Content-Disposition", f'inline; filename="{path.name}"')
         self.end_headers()
@@ -196,7 +291,25 @@ class _Handler(BaseHTTPRequestHandler):
 
         try:
             if route == "/" or route == "/index.html":
+                if self.ctx.auth_token:
+                    if "token" in qs:
+                        q_token = q_str("token", "")
+                        if _tokens_match(q_token, self.ctx.auth_token):
+                            self._send_token_redirect(self.ctx.auth_token)
+                        else:
+                            self._send_auth_required_html()
+                        return
+                    if not self._is_authenticated():
+                        self._send_auth_required_html()
+                        return
                 self._serve_file(STATIC_DIR / "index.html", inline=False)
+                return
+
+            if self.ctx.auth_token and not self._is_authenticated():
+                self._send_error_json(
+                    HTTPStatus.FORBIDDEN,
+                    "Authentication required. Open the tokenized URL shown in the terminal.",
+                )
                 return
 
             if route.startswith("/static/"):
@@ -314,6 +427,12 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if not self._check_origin():
             self._send_error_json(HTTPStatus.FORBIDDEN, "Cross-origin POST rejected")
+            return
+        if self.ctx.auth_token and not self._is_authenticated():
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN,
+                "Authentication required. Open the tokenized URL shown in the terminal.",
+            )
             return
 
         route = urlparse(self.path).path
@@ -517,19 +636,54 @@ class _WebServer(ThreadingHTTPServer):
 
 
 def create_server(
-    paths: RepoPaths, host: str = "127.0.0.1", port: int = 8765
+    paths: RepoPaths,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    auth_token: str | None = None,
 ) -> _WebServer:
     """Create a loopback-only ThreadingHTTPServer bound to 127.0.0.1."""
     safe_host = validate_loopback_host(host)
-    ctx = WebAppContext(paths)
+    ctx = WebAppContext(paths, auth_token=auth_token)
 
     class BoundHandler(_Handler):
         pass
 
     BoundHandler.ctx = ctx
     server = _WebServer((safe_host, int(port)), BoundHandler)
+    bound_port = int(server.server_address[1])
+    ctx.cookie_name = _cookie_name_for_port(bound_port)
     server.ctx = ctx
     return server
+
+
+def create_server_auto_port(
+    paths: RepoPaths,
+    host: str = "127.0.0.1",
+    preferred_port: int | None = None,
+    auth_token: str | None = None,
+    max_attempts: int = PORT_FALLBACK_ATTEMPTS,
+) -> tuple[_WebServer, int | None]:
+    """Bind to preferred_port (or UID-based default), falling back to a free port on conflict."""
+    base_port = default_user_port() if preferred_port is None else int(preferred_port)
+    attempts = max(1, int(max_attempts))
+    for offset in range(attempts):
+        candidate = base_port + offset
+        if candidate > 65535:
+            break
+        try:
+            server = create_server(
+                paths, host=host, port=candidate, auth_token=auth_token
+            )
+            bound_port = int(server.server_address[1])
+            fallback_from = base_port if bound_port != base_port else None
+            return server, fallback_from
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                continue
+            raise
+
+    server = create_server(paths, host=host, port=0, auth_token=auth_token)
+    return server, base_port
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -541,11 +695,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="127.0.0.1",
         help="Loopback bind host (only 127.0.0.1 or localhost allowed)",
     )
-    parser.add_argument("--port", type=int, default=8765, help="TCP port to listen on")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="TCP port to listen on (defaults to UID-based port with automatic fallback)",
+    )
     parser.add_argument(
         "--repo-root",
         default=None,
         help="Path to analysis-tools repository root (auto-detected if omitted)",
+    )
+    parser.add_argument(
+        "--gui-dir",
+        default=None,
+        help="Path to GUI directory (auto-detected if omitted)",
     )
     parser.add_argument(
         "--check-only",
@@ -558,7 +722,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     safe_host = validate_loopback_host(args.host)
-    paths = RepoPaths.from_repo_root(args.repo_root)
+    gui_dir = args.gui_dir if args.gui_dir is not None else Path(__file__).resolve().parents[2]
+    paths = RepoPaths.from_repo_root(args.repo_root, gui_dir=gui_dir)
 
     if not (STATIC_DIR / "index.html").is_file():
         print(f"error: static frontend missing at {STATIC_DIR}", file=sys.stderr)
@@ -567,28 +732,47 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_only:
         ctx = WebAppContext(paths)
         wf = ctx.calib_map.evaluate_counter_workflow(7000)
+        planned_port = args.port if args.port is not None else default_user_port()
         print("UI:          Local Web UI (127.0.0.1 only, zero external deps)")
         print(f"Host:        {safe_host}")
+        print(f"Default port:{planned_port}")
         print(f"Repo root:   {paths.repo_root}")
+        print(f"GUI dir:     {paths.gui_dir}")
         print(f"Static dir:  {STATIC_DIR}")
         print(f"run 7000:    valid={wf['valid']} mode={wf['mode']} steps={len(wf['steps'])}")
         return 0
 
-    server = create_server(paths, host=safe_host, port=args.port)
+    auth_token = generate_auth_token()
+    fallback_from: int | None = None
+    if args.port is not None:
+        server = create_server(
+            paths, host=safe_host, port=args.port, auth_token=auth_token
+        )
+    else:
+        server, fallback_from = create_server_auto_port(
+            paths, host=safe_host, auth_token=auth_token
+        )
     bound_host, bound_port = server.server_address[:2]
+    auth_url = f"http://{bound_host}:{bound_port}/?token={auth_token}"
 
     print("=" * 64)
     print(" analysis-tools Counter Calibration Web UI")
     print(f" Bound strictly to : http://{bound_host}:{bound_port}/")
+    if fallback_from is not None:
+        print(
+            f" Note              : default port {fallback_from} was in use; "
+            f"using {bound_port} instead."
+        )
+    print(f" Auth URL          : {auth_url}")
     print("")
     print(" Access options:")
-    print(f"  - VS Code Remote-SSH: open forwarded port {bound_port} ->")
-    print(f"      http://127.0.0.1:{bound_port}/")
+    print(f"  - VS Code Remote-SSH: open forwarded port {bound_port} with the Auth URL above:")
+    print(f"      {auth_url}")
     print("  - Plain SSH terminal: run on your local PC:")
     print(f"      ssh -L {bound_port}:127.0.0.1:{bound_port} <work-server-host>")
-    print(f"    then open http://127.0.0.1:{bound_port}/")
+    print(f"    then open {auth_url}")
     print("")
-    print(" Press Ctrl-C to stop.")
+    print(" Keep this token URL private. Press Ctrl-C to stop.")
     print("=" * 64, flush=True)
 
     try:

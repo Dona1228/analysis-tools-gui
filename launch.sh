@@ -13,12 +13,20 @@ fi
 PYTHON_BIN_DIR="$(cd -- "$(dirname -- "${PYTHON_BIN}")" && pwd)"
 export PATH="${PYTHON_BIN_DIR}:${PATH}"
 
-# Avoid /tmp on shared KEKCC login nodes
-if [[ -z "${TMPDIR:-}" || ! -w "${TMPDIR}" ]]; then
-    export TMPDIR="${GUI_DIR}/.cache/tmp"
+# Avoid /tmp on shared KEKCC login nodes and restrict cache permissions to owner
+CACHE_DIR="${GUI_DIR}/.cache"
+mkdir -p "${CACHE_DIR}"
+chmod 700 "${CACHE_DIR}"
+if [[ -z "${TMPDIR:-}" || ! -w "${TMPDIR}" || "${TMPDIR}" == "/tmp" || "${TMPDIR}" == /tmp/* ]]; then
+    export TMPDIR="${CACHE_DIR}/tmp"
     mkdir -p "${TMPDIR}"
+    chmod 700 "${TMPDIR}"
 fi
 
-PORT="${GUI_PORT:-8765}"
+PORT_ARGS=()
+if [[ -n "${GUI_PORT:-}" ]]; then
+    PORT_ARGS=(--port "${GUI_PORT}")
+fi
+
 cd "${GUI_DIR}"
-exec "${PYTHON_BIN}" -m app.web.server --host 127.0.0.1 --port "${PORT}" --repo-root "${REPO_ROOT}" "$@"
+exec "${PYTHON_BIN}" -m app.web.server --host 127.0.0.1 --repo-root "${REPO_ROOT}" --gui-dir "${GUI_DIR}" ${PORT_ARGS[@]+"${PORT_ARGS[@]}"} "$@"

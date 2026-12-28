@@ -369,3 +369,111 @@ def test_web_runner_writes_log_file(tmp_path: Path) -> None:
     log_path = Path(st["log_file"])
     assert log_path.is_file()
     assert "log-check-ok" in log_path.read_text(encoding="utf-8")
+
+
+def test_repo_paths_custom_gui_dir(tmp_path: Path) -> None:
+    repo = tmp_path / "analysis-tools"
+    custom_gui = repo / "analysis-tools-gui"
+    paths = RepoPaths.from_repo_root(repo, gui_dir=custom_gui)
+    assert paths.repo_root == repo.resolve()
+    assert paths.gui_dir == custom_gui.resolve()
+    assert paths.cache_dir == custom_gui.resolve() / ".cache"
+    assert paths.tmp_dir == custom_gui.resolve() / ".cache" / "tmp"
+
+
+def test_default_user_port_and_auto_port_fallback(tmp_path: Path) -> None:
+    from app.web.server import create_server_auto_port, default_user_port
+
+    p_a = default_user_port(1000)
+    p_b = default_user_port(1001)
+    assert p_a != p_b
+    assert 18000 <= p_a <= 27999
+    assert 18000 <= p_b <= 27999
+
+    paths = _make_temp_repo(tmp_path)
+    srv1 = create_server(paths, host="127.0.0.1", port=0)
+    occupied = int(srv1.server_address[1])
+    srv2 = None
+    try:
+        srv2, fallback_from = create_server_auto_port(
+            paths, host="127.0.0.1", preferred_port=occupied
+        )
+        assert int(srv2.server_address[1]) != occupied
+        assert fallback_from == occupied
+    finally:
+        if srv2 is not None:
+            srv2.server_close()
+        srv1.server_close()
+
+
+def test_token_authentication_flow(tmp_path: Path) -> None:
+    import http.cookiejar
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    paths = _make_temp_repo(tmp_path)
+    token = "test-secret-token"
+    server = create_server(paths, host="127.0.0.1", port=0, auth_token=token)
+    port = int(server.server_address[1])
+    base = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        for path in ("/", "/api/workflow?run=7000", "/static/styles.css"):
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(f"{base}{path}")
+            assert exc.value.code == 403
+
+        unauth_post = urllib.request.Request(
+            f"{base}/api/runner/clear",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_post:
+            urllib.request.urlopen(unauth_post)
+        assert exc_post.value.code == 403
+
+        with pytest.raises(urllib.error.HTTPError) as exc_bad:
+            urllib.request.urlopen(f"{base}/?token=wrong-token")
+        assert exc_bad.value.code == 403
+
+        no_redir_opener = urllib.request.build_opener(_NoRedirectHandler())
+        with pytest.raises(urllib.error.HTTPError) as exc_redir:
+            no_redir_opener.open(f"{base}/?token={token}")
+        assert exc_redir.value.code == 302
+        assert exc_redir.value.headers.get("Location") == "/"
+        set_cookie = exc_redir.value.headers.get("Set-Cookie", "")
+        assert f"counter_gui_auth_{port}={token}" in set_cookie
+        assert "HttpOnly" in set_cookie
+        assert "SameSite=Strict" in set_cookie
+
+        cj = http.cookiejar.CookieJar()
+        cookie_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        with cookie_opener.open(f"{base}/?token={token}") as resp:
+            assert resp.status == 200
+            assert "Counter Calibration GUI" in resp.read().decode("utf-8")
+
+        with cookie_opener.open(f"{base}/api/workflow?run=7000") as resp:
+            assert resp.status == 200
+
+        pdf_path = paths.output_pdf_dir / "run07000" / "rf_full_run07000.pdf"
+        qs = urllib.parse.urlencode({"path": str(pdf_path)})
+        with cookie_opener.open(f"{base}/api/artifact?{qs}") as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "application/pdf"
+
+        authed_post = urllib.request.Request(
+            f"{base}/api/runner/clear",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with cookie_opener.open(authed_post) as resp:
+            assert resp.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()

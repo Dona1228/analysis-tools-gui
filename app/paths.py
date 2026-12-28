@@ -12,17 +12,32 @@ class RepoPaths:
     """Centralized path layout for analysis-tools and its GUI."""
 
     repo_root: Path
+    gui_root: Path | None = None
 
     @classmethod
-    def from_repo_root(cls, repo_root: Path | str | None = None) -> "RepoPaths":
+    def from_repo_root(
+        cls,
+        repo_root: Path | str | None = None,
+        gui_dir: Path | str | None = None,
+    ) -> "RepoPaths":
         if repo_root is None:
             root = Path(__file__).resolve().parents[2]
         else:
             root = Path(repo_root).expanduser().resolve()
-        return cls(repo_root=root)
+
+        if gui_dir is not None:
+            resolved_gui: Path | None = Path(gui_dir).expanduser().resolve()
+        elif repo_root is None:
+            resolved_gui = Path(__file__).resolve().parents[1]
+        else:
+            resolved_gui = None
+
+        return cls(repo_root=root, gui_root=resolved_gui)
 
     @property
     def gui_dir(self) -> Path:
+        if self.gui_root is not None:
+            return self.gui_root
         return self.repo_root / "gui"
 
     @property
